@@ -1,0 +1,75 @@
+# Docker 映像工作流（AC-20）：先跑 pytest，通過後建置映像並推送至 GHCR；PR 只建置不推送。
+# 功能位置（行號）：
+# 觸發   on：push main / v* tag / PR / 手動      L14
+# 併發   concurrency：同 ref 新執行取消舊執行     L22
+# 權限   permissions：預設唯讀                    L26
+# 測試   test job：pytest 關卡                    L30
+# 建置   docker job：needs test                   L42
+# 登入   GHCR，PR 事件略過                        L51
+# 標籤   metadata-action                          L58
+# 推送   build-push-action 與 GHA 快取            L68
+
+name: Docker
+
+on:
+  push:
+    branches: [main]
+    tags: [v*]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m pytest
+
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: latest=false
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major.minor}}
+            type=sha
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
