@@ -99,7 +99,8 @@
 - 遠端：`origin` → `https://github.com/s12ryt/tg-ai-chater`（**Public**，使用者確認）；`agent/` 目錄一併納入版控（使用者確認）
 - `.env`、`data/`、`.venv/`、`skills_store/` 由 `.gitignore` 排除；發佈前機密掃描零命中（`.env.example` 與測試中的 token 皆為佔位值）
 - 第 24 個提交 `73895a8 ci: build and push docker image to ghcr`（`.github/workflows/docker.yml` + `tests/test_ci_workflow.py` 同提交）；推送後 GitHub Actions run **46176083176** 全綠（test job 31s：784 個測試在 Linux runner 通過；docker job 1m35s）
-- 映像：`ghcr.io/s12ryt/tg-ai-chater`，目前標籤 `main`、`sha-73895a8`；匿名 token 查 `/v2/s12ryt/tg-ai-chater/tags/list` 回 200 → 套件繼承 repo 的 Public，可匿名 `docker pull`
+- 文件提交觸發的第二次 run **46176501654** 同樣全綠（test 32s；快取命中後 docker job 僅 23s，首次為 1m35s）
+- 映像：`ghcr.io/s12ryt/tg-ai-chater`；每次 push main 新增 `sha-<短雜湊>` 標籤並把 `main` 指向最新映像（首批為 `sha-73895a8`、`sha-99f0b72`）；匿名 token 查 `/v2/s12ryt/tg-ai-chater/tags/list` 回 200 → 套件繼承 repo 的 Public，可匿名 `docker pull`
 - 工作流無 `paths-ignore`，`agent/` 的文件提交也會觸發重建並覆蓋 `main` 標籤（文件提交本身不改程式碼，重建結果相同）
 
 ## 注意事項
