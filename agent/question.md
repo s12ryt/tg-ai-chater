@@ -519,3 +519,113 @@ question 工具追問結果（逐字）：
 1. AC-20.1 ~ 20.9 至少對應一個具名測試，且曾於 RED 階段因「工作流檔案不存在」失敗。
 2. `actionlint` 零錯誤；既有 777 測試維持全綠。
 3. 推送後以 `gh run watch` 確認 main 事件的真實執行為綠燈，並以匿名 token 驗證 `ghcr.io/s12ryt/tg-ai-chater` 的 tag 清單可讀（Public 映像）。tag / PR 事件未實際觸發，列為剩餘風險。
+
+## AC-21 群組無反應根因修復（第八階段）
+
+使用者原話：「接手這個項目並查看為什麼在群裡@機器人沒反應」、「那個群組是私人群 普通bot好像回覆不了所以會產生沒有回覆的樣子」、「還有不管在私聊還是在群聊都沒有使用"回覆"正確回覆用戶」、「還要有那個"輸入中...."的狀態」。
+
+| 編號 | 驗收標準 |
+| --- | --- |
+| 21.1 | 圖片／貼圖／語音／影片的 `caption` 能觸發：群組 @ 開頭、@ 夾句中、私聊圖文都進 `service.chat`，且 @ 的部分被剝除 |
+| 21.2 | 群組圖文沒有 @ 時只走 `observe`，不回覆也不寫對話歷史 |
+| 21.3 | 同時有 `text` 與 `caption` 時以 `text` 為準 |
+| 21.4 | 回覆前必定送出一次 `sendChatAction("typing")`，且在 `await` 模型之前完成（不依賴背景排程） |
+| 21.5 | forum 子話題的 typing 必須帶 `message_thread_id` |
+| 21.6 | ambient 旁觀訊息不送 typing |
+| 21.7 | typing 送不出去（含 `RuntimeError` 等非 Telegram 例外）仍須照常回覆 |
+| 21.8 | 回覆第一段用 Telegram「回覆」串起發問的那則訊息；原訊息被刪時自動降級為普通發送 |
+| 21.9 | 沒有發言權時（`TelegramAPIError`）只留 log，不得讓 handler 拋例外中斷 |
+| 21.10 | 讀不了的附件必須留下含 chat id 與型別代號的 log，不再只有 `Update is not handled` |
+| 21.11 | 私聊或被 @／被回覆時，讀不了的附件要給三段式說明；群組未 @ 時保持安靜 |
+| 21.12 | 讀不了的附件不得進入 `service.chat` |
+| 21.13 | 啟動時自動 `delete_webhook(drop_pending_updates=True)` 並印出 webhook／username／privacy mode 三項的中文自檢報告 |
+| 21.14 | 自檢任一步驟失敗都不得阻止機器人啟動 |
+
+### 驗收方式
+
+1. AC-21.1 ~ 21.14 各至少對應一個具名測試，且均於 RED 階段實際失敗（caption 7 failed、typing 4 failed、unhandled 6 failed、probe ImportError）。
+2. 新增測試一律使用真實 `aiogram.types` 與真實 `Dispatcher.feed_update()`，不接受只驗純函式的替身測試；entity offset 以 UTF-16 code unit 計算。
+3. 全套 847 測試全綠，零警告；修復前的 784 項不得有回歸。
+4. 剩餘風險：仍未對真實 Telegram 伺服器發送訊息；privacy mode 與私人群組發言權限屬平台設定，程式只能診斷與提示。
+
+## AC-22 拉群守門（只有管理員能拉機器人進群）
+
+使用者需求原話：「還有只能由管理員拉群 檢測是否由設定的管理員id拉群否則自動退出」
+
+### 使用者已確認的三項邊界決策
+
+| # | 問題 | 決定 |
+| --- | --- | --- |
+| 22.A | `ADMIN_IDS` 空白或忘記設定時怎麼辦 | 一律退出（fail-closed，與 `core/auth.py` 的 `can()` 一致），log 寫明原因 |
+| 22.B | 退出前要不要說一句 | 要，三段式說明讓拉的人知道要找管理員；沒發言權時只寫 log，不影響退出 |
+| 22.C | 要不要清理已經在裡面的舊群 | 不要，只檢查被拉進群的那一刻；Bot API 也沒有「列出我在哪些群」的端點 |
+
+### 驗收標準
+
+| # | 標準 |
+| --- | --- |
+| 22.1 | 管理員把機器人拉進群組：留在群裡，不退出、不發拒絕訊息 |
+| 22.2 | 非管理員拉進群組：先發三段式說明，再呼叫 `leaveChat` |
+| 22.3 | `ADMIN_IDS` 為空時任何人拉群都退出（fail-closed） |
+| 22.4 | 拉群者身分讀不到（`from_user` 為 None，例如匿名管理員）一律退出 |
+| 22.5 | 私聊的 `my_chat_member`（被 block 再 unblock，old=kicked→new=member）絕不可觸發 `leaveChat` |
+| 22.6 | 群內狀態升級（member→administrator）不算新加入，不做任何事 |
+| 22.7 | 被踢出或自己離開（new=left/kicked）不做任何事 |
+| 22.8 | 拒絕訊息走 `core/errors.py:detail()` 三段式（NF-8），不得自行拼接 |
+| 22.9 | 發拒絕訊息失敗（群組限制發言）仍必須完成 `leaveChat`，只留 log |
+| 22.10 | `leaveChat` 失敗不得讓 handler 爆掉，只留 log |
+| 22.11 | 判定邏輯是純函式（`bot/gate.py`），不呼叫 TG API、不讀 DB |
+| 22.12 | 頻道（channel）與超級群組（supergroup）比照群組處理 |
+
+### 驗收方式
+
+1. AC-22.1 ~ 22.12 至少對應一個具名測試，且曾於 RED 階段因「`bot/gate.py` 不存在」失敗。
+2. 端到端測試用真實 `aiogram.types.ChatMemberUpdated` 與真實 `Dispatcher.feed_update()`，不只驗純函式。
+3. 既有 847 測試維持全綠。
+4. `my_chat_member` 由 aiogram 的 `resolve_used_update_types()` 自動加進 allowed_updates，須有測試確認它在清單內。
+
+### AC-22 驗收結果
+
+全部 22.1 ~ 22.12 已通過：`tests/test_gate.py` 15 項（純函式層，含私聊永不算加入、升級不算加入）+ `tests/test_join_guard.py` 12 項（端到端，含管理員放行、陌生人退出、空名單全退、`from_user` 為 None 退出、私聊 unblock 不退、沒發言權仍退、`leave_chat` 失敗不爆 handler）。全套回歸 **874 passed**。
+
+## AC-23：群聊說話者身分（不要再把 A 的事記到 B 身上）
+
+使用者需求原話：「在群聊中好像有"記憶混亂"的情形,具體就是不知道哪個用戶是哪個用戶」
+
+### 驗收標準
+
+23.1 `stamp(name, user_id)` 名字與 id 都有時回兩個鍵的 dict；只有其中一個時只回那一個
+23.2 `stamp` 名字與 id 皆空回 `None`（不在 payload 留垃圾）；名字只有空白不算名字；名字會 trim
+23.3 `name_of(payload)` 在 payload 為 `None`、字串、列表或名字非字串時一律回空字串，絕不拋例外
+23.4 `voiced("user", content, payload)` 有名字時回 `f"{name}：{content}"`（全形冒號）
+23.5 `voiced` 對 `assistant` 與 `tool` 角色原樣回傳，不冠名
+23.6 `voiced` 無 payload 或無名字時原樣回傳，不留裸冒號
+23.7 送進 LLM 的 history 裡，使用者發言帶自己的名字前綴，assistant 回覆不帶
+23.8 兩人輪流發言時各自歸各自；同樣的文字由不同人說，最終字串必須不同
+23.9 沒給 `speaker` 時行為與改動前一致（空白 `speaker` 不得產生裸冒號）
+23.10 `messages` 表存的是原話，名字另存 `payload`；重讀歷史不會疊成「小明：小明：…」
+23.11 `service.chat(chat_id, user_id, text, name)` 把 `speaker` 傳給 agent、把 `name` 傳給 memory 的 `context_for`
+23.12 注入的側寫標題帶當事人名字，沒名字時退回「這位使用者」
+
+### 驗收結果
+
+全部 23.1 ~ 23.12 通過：`tests/test_speaker.py` 18 項（純函式層）+ `tests/test_speaker_identity.py` 13 項（真實 sqlite + 假 LLM 端到端）。全套回歸 **905 passed**（基線 874 + 31）。
+
+## AC-24：鯨魚娘人設符合社群正式設定
+
+使用者原話：「話說鯨魚娘這個形象講話不應該是這個樣子吧 你搜尋一下之後改一下提示詞」
+
+- 24.1 `PERSONA` 必須叫使用者「魚片」
+- 24.2 `PERSONA` 必須寫愛吃白米飯
+- 24.3 `PERSONA` 必須含「肥」且含「不准／不許／別叫」之一（死不承認自己肥）
+- 24.4 性格必須同時有傲嬌、嘴甜、黏人
+- 24.5 必須標出原型「溟月」的出處
+- 24.6 「老闆」「爸爸」「token 來」「金主」四個自創設定必須全部不在 `PERSONA` 裡
+- 24.7 外觀設定（鯨魚娘、女僕、DeepSeek、大肥魚）與既有行為條款（不套模板、使用者用的語言、已掛載的工具）不得破壞
+- 24.8 `PERSONA` 仍是系統提示的基底（`llm.system == PERSONA`），技能與記憶注入都接在它後面
+
+驗收方式：`tests/test_persona.py` 的 `TestCanonLore` 六項 + 原有四項，共 10 passed；全套 911 passed。
+
+### 驗收結果
+
+全數通過。

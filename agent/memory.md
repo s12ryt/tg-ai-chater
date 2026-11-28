@@ -121,3 +121,32 @@
 - 本機沒有 `docker` 指令：工作流語法以 `actionlint`（repo 根目錄）驗證，真實建置結果看 GitHub Actions run
 - `.github/workflows/docker.yml` 檔頭的行號標註由 `test_ci_workflow.py` 驗證（AC-20.9），改動行數時須同步更新檔頭
 - `pyproject.toml` 的 addopts 已含 `-q`，指令列不要再加 `-q`（會變 `-qq` 而不印摘要行）
+- 不要用 `2>&1 | Select-Object -Last N` 跑 pytest：PowerShell 管線緩衝會等全部輸出完成才放行，看起來像卡死（實測 180 秒零輸出）
+- `aiogram.utils.chat_action.ChatActionSender` 不可用於有假 Bot 替身的測試：`__aexit__` 的 `await self._closed_event.wait()` 等不到 worker 收尾，整個測試 hang（實測 300 秒超時）。typing 心跳已改為 `bot/app.py` 自寫（先 await 送一次再起每 4 秒的 task）
+- 跑 pytest 建議加 `-p no:cacheprovider`；懷疑 hang 時先用小 timeout 取部分輸出判斷卡在第幾項
+- `bot/app.py` 的 `_send()` 是唯一發送出口，新增回覆路徑不得直接呼叫 `message.answer()` / `message.reply()`，否則沒發言權時會讓 handler 整個爆掉
+- 假 Message 替身必須具備 `reply()`、`is_topic_message`、`message_thread_id`、`chat.id`；假 Bot 替身必須具備 `send_chat_action()`，否則 `guarded()` 會在 `_thinking` 的 `__aenter__` 就炸掉
+- 直接呼叫 handler 的舊測試注意簽名：`on_mcp` / `on_skill` / `on_ctx` / `on_patch` 都已多一個 `bot: Bot` 第三參數
+- `feed_update()` 未被任何 handler 接走時回傳的是 `aiogram.dispatcher.event.bases.UNHANDLED` sentinel（truthy，不是 None）；驗證「有被接走」要寫 `is not UNHANDLED`
+- aiogram 3.34 的 `Poll` 需要 `allows_revoting` / `members_only`，`PollOption` 需要 `persistent_id`，建構測試資料時不可省略
+- `agent/` 四份記錄合計約 74KB，更新時用 `Add-Content` 追加，不要讀全文
+- aiogram 3.34 建構 `ChatMember` 替身時：`kicked` 狀態（`ChatMemberBanned`）必填 `until_date`；`administrator`（`ChatMemberAdministrator`）必填 13 個欄位（`can_be_edited`、`is_anonymous`、`can_manage_chat`、`can_delete_messages`、`can_manage_video_chats`、`can_restrict_members`、`can_promote_members`、`can_change_info`、`can_invite_users`、`can_post_stories`、`can_edit_stories`、`can_delete_stories`、`can_send_welcome_messages`）。建議傳原始 dict 給 `ChatMemberUpdated.model_validate()` 讓 pydantic 自己挑子型別，並用 `dict.fromkeys(_RIGHTS, False)` 補齊
+- 註冊 `@router.my_chat_member()` 後不需改 `run.py`：`Dispatcher.start_polling()` 會呼叫 `resolve_used_update_types()` 自動把 `my_chat_member` 加進 allowed_updates
+- 私聊被使用者封鎖再解除封鎖也會送來 `my_chat_member`，而且正好是 `kicked` → `member`。任何「是否被拉進群」的判定都必須先排除 `chat_type == "private"`，否則機器人會去 `leave_chat` 私聊
+- `ChatMemberUpdated` 的 `from_user` 欄位在原始 JSON 裡叫 `from`（Python 保留字），建構替身時要用 `"from"` 這個 key；要測 `from_user is None` 得先給假值再 `model_copy(update={"from_user": None})`
+- 群組守門的退出動作用兩個獨立的 `with suppress(Exception)` 分別包 `send_message` 與 `leave_chat`，發訊息失敗絕不能阻止退出
+- `gate.py` 刻意不依賴 aiogram，判定邏輯才能同時被 `service.py`（純邏輯層）與 `app.py`（aiogram 層）引用
+- 群聊「記憶混亂」的真正原因不是記憶層壞掉，而是 `messages` 表的 `role="user"` 不帶身分。LLM 看到連續多則無名 `user:` 訊息會當成同一個人，所以 A 說的事會被答到 B 身上。修法是送進模型前冠上名字，不是加大 context
+- `messages.payload`（JSON 欄位）早就存在但從未被 `agent.handle()` 使用，拿來存 `{"name": ..., "user_id": ...}` 不需動 schema。`get_history` 回的 `MessageRow.payload` 已自動 `json.loads`
+- **DB 一律存原話，名字前綴只在組 history 的那一刻才加**。若把帶前綴的字串寫進 DB，下一輪重讀會疊成「小明：小明：…」。`tests/test_speaker_identity.py` 的 `TestPayloadStored` 有一項專門守這個
+- assistant 的回覆絕不可冠名前綴，否則模型會把自己的話當成別人說的
+- `bot/app.py` 的 `_display(user)` helper（`getattr(user, "full_name", "")`）早就存在且 `_observe` 一直在用，名字在 handler 層本來就拉得到。這類「資料其實有、只是沒往下傳」的缺陷，先 grep 既有 helper 再動手
+- 改動 `service.chat()` 或 `agent.handle()` 的簽名會打爛大量假替身（本輪 23 failed）。假 service 補 `name=""` 預設參數、假 agent 補 `**kw` 吸掉新 kwargs，是最不動斷言的修法
+- 用 `**kw` 收集呼叫參數的假替身（例如 `FakeMemory.context_for(**kw)` 把 kw 存進 `self.asked`），一旦真實呼叫多傳一個參數，斷言的 dict 就要同步加欄位，否則會失敗在「多了一個 key」
+- `core/profile.py:transcript(rows, *, with_name=False)` 預設是**不帶名字**的。`refresh_vibe` 用 `with_name=True`、`refresh_person` 原本用預設值，兩者不一致正是個人側寫不含名字的原因
+- `core/memory.py` 的 `TITLES` 改成 `{who}` 模板後，要留 `_ANON = "這位使用者"` 作為沒名字時的退路，並用 `raw.format(who=who)` 在迴圈內渲染。改前先 grep 確認無測試檔引用 `TITLES`
+- 人設這種「看起來像常識」的內容最容易寫錯：舊 `PERSONA` 裡的「老闆／爸爸／金主／token 來」全是自創，社群正式設定是「魚片」與「白米飯」。涉及既有角色或品牌的文案，動手前先搜尋查核，別憑印象寫
+- 查核要找多個獨立來源交叉比對：「魚片」這個稱呼在鉅亨網、知乎、搜狐三個來源都出現才採用
+- 改人設前先 grep 測試檔有沒有硬碼舊字串。`tests/test_persona.py` 的 needles 含 `"token"`，整檔重寫後會變成假失敗（本輪有先處理，所以 911 全綠）
+- 人設測試用「關鍵字在不在 PERSONA 裡」的方式驗，比驗全文相等好維護：既能守住不能破的設定，又允許行文自由調整
+- `PERSONA` 是 `build_system_prompt(base=PERSONA)` 的基底，改它會影響所有對話，但不影響側寫與氛圍摘要（那兩個用 `profile.py` 自己的 system）

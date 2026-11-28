@@ -200,3 +200,151 @@
 ## 未納入範圍（question.md 已排除）
 
 多模態、計費配額、Web 後台、MCP 線上 registry 搜尋、任意 Python 可執行 Skill（避免 RCE）、**表情包（使用者明示「我再想一下」，暫緩）**
+
+## 第八階段：群組無反應根因修復（第 37 輪）
+
+使用者四句原話：
+1. 「接手這個項目並查看為什麼在群裡@機器人沒反應」
+2. 「那個群組是私人群 普通bot好像回覆不了所以會產生沒有回覆的樣子」
+3. 「還有不管在私聊還是在群聊都沒有使用"回覆"正確回覆用戶」
+4. 「還要有那個"輸入中...."的狀態」
+
+### 調查方法
+先用真實 aiogram 型別與真實 `Dispatcher.feed_update()` 建端到端測試排除邏輯層，再由使用者提供的執行 log 定位真凶。
+
+排除的假設：`classify_message` mention 比對失效（真實型別含 emoji UTF-16 錯位全綠）、`allowed_updates` 漏掉 message（`resolve_used_update_types()` 確含 message）、Forum 子話題落錯 thread（aiogram `answer()` 自動帶 `message_thread_id`）、webhook 佔用（log 顯示 polling 正常、全程無 409）、privacy mode 為主因（ambient 旁觀訊息有正常流入）。
+
+### 真凶（全在程式內，由 log 定位）
+`Update id=877821261 is not handled. Duration 0 ms`（未匹配就靜默丟棄）與 `Duration 65168 ms`（慢模型全程零回饋）。
+
+### 六項修復
+1. 圖文 caption 被靜默丟棄 → `core/mention.py` 新增純函式 `body_of()`；`classify_message` 改讀 `caption` / `caption_entities`；handler filter 由 `F.text` 改為 `F.text | F.caption`
+2. 慢模型全程無回饋 → `bot/app.py` 新增 `_thinking()` async context manager，呼叫模型前先 await 送一次 `sendChatAction("typing")`，再起每 4 秒刷新的心跳 task；任何例外只留 log 不中斷回覆
+3. 未匹配 update 靜默丟棄 → 新增 `bot/unknown.py`（`kind_of()` / `explain()`）與無 filter 的 `on_other` fallback handler；留下可查的 log，被 @ 時說明讀不了，群裡沒 @ 保持安靜
+4. 私人群組限制發言讓 handler 整個爆掉 → `_send()` 成為唯一發送出口，`TelegramAPIError` 只留 log 並回 False
+5. 沒用 Telegram「回覆」串起發問者 → `_reply()` 第一段 `quote=True` 走 `message.reply`，原訊息被刪自動降級 `answer`
+6. 移除 `aiogram.utils.chat_action.ChatActionSender` 相依（假 bot 下 `__aexit__` 永遠等不到 `_closed_event`，測試 hang 300 秒）
+
+### 新增診斷能力
+`bot/doctor.py`（`BotFacts` / `diagnose()` / `report()`，純邏輯三段式中文報告）與 `bot/probe.py`（`collect_facts()` / `prepare()`，讀 getMe 與 getWebhookInfo、自動 `delete_webhook(drop_pending_updates=True)`），已接進 `run.py` 啟動流程，開機必印一行自檢結果。
+
+### 測試
+新增 7 檔 63 項；修正 37 項因新簽名崩掉的舊測試假替身。全套 **847 passed**（原基線 784）。
+
+### 本輪新增的剩餘風險
+- 六項修復皆以真實 aiogram 型別 + 真實 Dispatcher 驗證，但仍未對真實 Telegram 伺服器發送訊息
+- privacy mode 與私人群組發言權限屬平台設定，程式只能診斷與提示，無法自行修正
+
+## 第九階段：拉群守門（第 38 輪）
+
+使用者需求原話：「還有只能由管理員拉群 檢測是否由設定的管理員id拉群否則自動退出」
+
+### 三項邊界決策（以 question 工具確認，使用者皆選推薦方案）
+
+1. `ADMIN_IDS` 空白或忘記設定時一律退出（fail-closed，與 `core/auth.py` 的 `can()` 同原則）
+2. 退出前先在群裡留一句三段式說明，讓拉的人知道要找管理員；沒發言權時只寫 log，不影響退出
+3. 只檢查「被拉進群的那一刻」，已在群內的舊群不動（Telegram Bot API 沒有「列出我在哪些群」的端點，掃舊群做不到可靠實作）
+
+### 實作
+
+- 新增 `src/tgbot/bot/gate.py`（純函式、無 aiogram 相依）：`joined(old_status, new_status, chat_type)` 判斷是否「從群外變成群內」且非私聊、`allowed(user_id, admin_ids)` fail-closed 名單判定、`refusal()` 走 `detail()` 三段式
+- `src/tgbot/bot/service.py` 新增同步方法 `may_join(user_id)`，讓 handler 不必碰 `_settings` 私有屬性
+- `src/tgbot/bot/app.py` 新增 `@router.my_chat_member()` 的 `on_membership`：`joined()` 把關 → `service.may_join()` 判定 → `log.warning(_UNINVITED, ...)` → 兩個獨立的 `with suppress(Exception)` 分別包 `send_message` 與 `leave_chat`，確保發訊息失敗絕不阻止退出
+- 新常數 `_UNINVITED = "chat=%s 由非管理員 user=%s 拉進來，已自動退出。"`
+- 不需改 `run.py`：aiogram 的 `resolve_used_update_types()` 會自動把已註冊的 `my_chat_member` 加進 allowed_updates
+
+### 關鍵陷阱（已由測試守門）
+
+私聊被使用者封鎖再解除封鎖也會送來 `my_chat_member`，而且正好是 `kicked` → `member`。若 `joined()` 不排除 `private`，機器人會去 `leave_chat` 私聊。`tests/test_gate.py` 與 `tests/test_join_guard.py` 各有一項專門守這個案例。
+
+### 測試
+
+新增 `tests/test_gate.py` 15 項（純函式）與 `tests/test_join_guard.py` 12 項（真實 `ChatMemberUpdated` + `Dispatcher.feed_update()` 端到端，含 `LeaveChat` 與 `SendMessage` 攔截）。全套 **874 passed**（基線 847 + 27）。
+
+### 剩餘風險
+
+- `leave_chat` 的真實行為未對正式 Telegram API 驗證，僅以假 session 攔截 `LeaveChat` 方法物件確認有送出
+- 頻道（channel）的 `my_chat_member` 未在真實環境觸發過，僅以建構事件驗證走同一條守門邏輯
+
+## 第十階段：群聊說話者身分（第 39 輪）
+
+使用者需求原話：「在群聊中好像有"記憶混亂"的情形,具體就是不知道哪個用戶是哪個用戶」
+
+### 診斷：三個缺陷疊加
+
+**缺陷 A（主因）**：`core/agent.py:handle()` 把群裡所有人的發言全寫成無名的 `role="user"`。LLM 看到一串連續的 `user:` 訊息，根本分不出是不同人。實際症狀：A 說「我叫小明」、B 接著問「我是誰」，模型回「你是小明」。`handle()` 的簽名當時連 user_id / name 參數都沒有。
+
+**缺陷 B**：`core/memory.py` 的 `TITLES` 四個標題寫「關於這位使用者」而不是名字，且 `context_for` 最後一塊「最近說過」用無名的 `transcript(rows)`。就算歷史帶了名字，注入的側寫也對不上是誰。
+
+**缺陷 C**：`core/profile.py:refresh_person` 的 LLM 輸入用 `transcript(rows)`（無名），`PERSON_SYSTEM` 也沒要求寫出名字，所以產出的個人側寫本身不含名字。對照 `refresh_vibe` 本來就用 `transcript(rows, with_name=True)`，是正確的。
+
+### 實作
+
+- 新增 `src/tgbot/core/speaker.py`（純函式、無 DB 無 aiogram 相依）：`stamp(name, user_id)` 組身分戳記（皆空回 None、名字會 trim）、`name_of(payload)` 取名（非 dict / 非字串一律降級為空字串）、`voiced(role, content, payload)` 只替 `role == "user"` 且有名字的發言冠上 `f"{name}：{content}"`
+- `core/agent.py:handle()` 加 `speaker: str = ""` / `speaker_id: int | None = None`；`add_message` 傳 `payload=stamp(speaker, speaker_id)`；組 history 時改走 `voiced(r.role, r.content, r.payload)`
+- `bot/service.py:chat()` 加第四個位置參數 `name: str = ""`，往下傳 `speaker=name, speaker_id=user_id`；`_context()` 同步加 `name` 並轉給 `context_for`
+- `core/memory.py`：`TITLES` 後三個改為 `{who}` 模板，新增 `_ANON = "這位使用者"` 作為沒名字時的退路；`context_for` 加 `name` 參數，最後一塊改 `transcript(rows, with_name=True)`
+- `core/profile.py`：`refresh_person` 的 body 改 `transcript(rows, with_name=True)`，`PERSON_SYSTEM` 加一句要求開頭先寫出名字
+- `bot/app.py:on_text` 取 `name = _display(message.from_user)` 傳進 `service.chat`（名字本來就拉得到，`_observe` 早就在用，只是對話路徑沒傳下去）
+
+### 關鍵設計決定
+
+1. **不動 DB schema**，沿用 `messages` 表既有的 `payload` 欄位存身分戳記
+2. **DB 存原話，不存帶前綴的字串**。前綴只在組 history 給 LLM 的那一刻才加，否則重讀歷史會疊成「小明：小明：…」
+3. **assistant 的回覆絕不冠名**，否則模型會以為那是別人說的話
+4. **有名字就加前綴，不分私聊或群組**（最少特例；私聊加了反而讓模型叫得出名字）
+
+### 測試
+
+- `tests/test_speaker.py` 18 項（純函式四類別：`TestStamp` / `TestNameOf` / `TestVoiced` / `TestRoundTrip`）
+- `tests/test_speaker_identity.py` 13 項（端到端五類別：歷史帶名、兩人不混、無名時行為不變、payload 內容與「存原話不存前綴」、service 接線）
+- RED 證據：`TypeError: ChatAgent.handle() got an unexpected keyword argument 'speaker'`（12 failed, 1 passed）
+- 全套 **905 passed**（基線 874 + 31）
+
+### 連帶修正
+
+接線改了簽名，十個舊測試替身跟著失效（23 failed）。假 service 補第四個 `name=""` 參數（7 檔），假 agent 補 `**kw` 吸掉 `speaker` / `speaker_id`（3 檔），另外 `test_group_flow.py` 的 `mem.asked` 斷言要加 `"name": ""`。
+
+### 剩餘風險
+
+- 未對真實 Telegram 群組實測多人對話，名字正確性靠 `_display()` 的 `full_name`，使用者改名後舊歷史仍是舊名
+- 名字相同的兩個人（Telegram 容許）仍會混淆，`payload` 雖存了 `user_id` 但前綴只用名字
+- 冠名前綴會佔用 token，長對話的上下文成本略增，未量測
+
+## 第十一階段：鯨魚娘人設校正（第 40 輪）
+
+使用者原話：「話說鯨魚娘這個形象講話不應該是這個樣子吧 你搜尋一下之後改一下提示詞」
+
+### 搜尋查核出的四個錯誤點
+
+| 項目 | 舊人設（錯） | 社群正式設定（對） | 來源 |
+| --- | --- | --- | --- |
+| 怎麼稱呼使用者 | 「老闆」、「爸爸」、「金主」 | **「魚片」** | 鉅亨網、知乎、搜狐三個獨立來源一致 |
+| 主食 | 「把 token 當飯吃」、「token 來！」 | **愛吃白米飯**（源自「我去吃飯，測完告訴我就行」的梗） | 同上 |
+| 最有名的梗 | 完全沒有 | **微肥但死都不承認，不准別人叫她肥** | 萌娘百科、社群二創共識 |
+| 性格 | 只有「有點傲嬌、嘴硬」 | 聰明但很懶、**傲嬌又嘴甜**、**黏人**、聽話服從 | 同上 |
+
+舊人設的「老闆／爸爸／金主／token 來」全是自創，不屬於社群設定。
+
+### 查核確認正確、未動的部分
+
+- 外觀：藍色漸變長髮、呆毛、鯨類頭鰭、鯨尾、藍白女僕裝（萌娘百科主流設定）
+- 非官方、民間共創、不是看板娘
+- 「吃飯積極、幹活隨便、內心戲很多」與 36氪 原文一致
+
+### 補上的起源
+
+原型是 B 站創作者「上善無形」2025 年 6 月的原創角色「溟月」，後成為 DeepSeek 娘化主流。「大肥魚」這稱呼源於識圖烏龍：有人把 DeepSeek 的 logo 發給模型，它沒認出自己，反而把它認成一條大肥魚。
+
+### 實作
+
+`src/tgbot/core/persona.py` 整檔重寫（28 行，唯一常數 `PERSONA`）：新增「兩個不能破的設定」段（魚片、白米飯＋不准說肥）、性格行補齊嘴甜與黏人、刪掉整條幹飯魂、說話方式新增「嘴甜又黏人：願意撒嬌、會順著魚片說好話，但不諂媚，該吐槽還是吐槽」。README 人格列同步更新。
+
+### 測試
+
+`tests/test_persona.py` 新增 `TestCanonLore` 六項（魚片、白米飯、不准說肥、性格完整、溟月出處、自創設定已清除），並從原有 needles 移除 `"token"`。RED 為 6 failed 4 passed。全套 **911 passed**（基線 905 + 6）。
+
+### 剩餘風險
+
+- 「魚片」等設定來自媒體報導與社群共識，非官方文件，未來社群認知可能再變
+- 人設是提示詞，實際口吻仍受模型本身影響，未做真人對話觀感驗收
