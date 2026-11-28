@@ -477,3 +477,45 @@ question 工具追問結果（逐字）：
 
 1. AC-19.1 ~ 19.9 至少對應一個具名測試，且曾於 RED 階段失敗。
 2. 估算器與 client 測試全程不以真實網路取得 tokenizer 或 API 回應。
+
+---
+
+# 第七階段驗收標準：自動編譯 Docker 映像的 GitHub Actions
+
+需求原文：「做一個自動編譯docker鏡像的actions」
+
+question 工具追問結果（逐字）：
+
+- 映像去向 →「GitHub Container Registry (Recommended)」
+- 觸發時機 →「push main + tag + PR (Recommended)」
+- 測試關卡 →「先跑 pytest (Recommended)」
+
+推論：
+
+- D22 映像發佈到 `ghcr.io/s12ryt/tg-ai-chater`，以 repo 內建 `GITHUB_TOKEN` 登入，不新增任何 secret
+- D23 PR（含 fork PR）只建置、絕不登入、絕不推送；與其他事件一樣必須先通過 pytest
+- D24 標籤規則：push main / 手動觸發 → `main`、`sha-<短雜湊>`；推送 `v*` tag → `<版本>`、`<主.次>`、`latest`、`sha-<短雜湊>`。`latest` 以明確規則產生，不依賴 metadata-action 的預設行為
+- D25 權限最小化：工作流層級 `contents: read`，僅 docker job 額外取得 `packages: write`
+- D26 另開 `workflow_dispatch` 手動入口（免提交即可重建），走同一套步驟
+- D27 工作流檔案與其他程式碼同受 TDD 約束：以 PyYAML（既有執行期依賴）解析 `.github/workflows/docker.yml` 做結構測試
+- D28 action 一律釘在查證當下的最新主版本（checkout v7、setup-python v7、buildx v4、login v4、metadata v6、build-push v7；已逐一下載 `action.yml` 核對輸入參數存在）
+
+### AC-20 Docker 工作流（`.github/workflows/docker.yml`、`tests/test_ci_workflow.py`）
+
+| ID | 驗收條件 |
+|----|---------|
+| 20.1 | 觸發：`push` 到 `main`、`push` `v*` tag、`pull_request` 到 `main`、`workflow_dispatch` 四者並存；同一 ref 的新執行取消進行中的舊執行 |
+| 20.2 | `docker` job `needs: test`；`test` job 在 ubuntu 以 Python 3.11 安裝 `.[dev]` 後執行 `pytest`，失敗即不建置 |
+| 20.3 | PR 事件：登入步驟以 `if` 排除，建置步驟 `push` 參數為 `${{ github.event_name != 'pull_request' }}` |
+| 20.4 | 登入 GHCR：registry `ghcr.io`、username `${{ github.actor }}`、password `${{ secrets.GITHUB_TOKEN }}` |
+| 20.5 | 權限：頂層 `contents: read`；`docker` job 為 `contents: read` + `packages: write` |
+| 20.6 | 標籤規則：`type=ref,event=branch`、`type=semver,pattern={{version}}`、`type=semver,pattern={{major.minor}}`、`type=sha`，以及只在 tag 上啟用的 `latest`（`flavor: latest=false`）；映像名 `ghcr.io/${{ github.repository }}` |
+| 20.7 | 建置步驟：`context: .`，`tags` / `labels` 分別接自 metadata 步驟輸出，`cache-from: type=gha`、`cache-to: type=gha,mode=max` |
+| 20.8 | 兩個 job 的第一個步驟皆為 `actions/checkout@v<n>`；所有 action 皆為 `<owner>/<repo>@v<主版本>`，不得用 `@main` / `@master` |
+| 20.9 | 檔頭 1~35 行標註各段功能位置 |
+
+### 驗收方式
+
+1. AC-20.1 ~ 20.9 至少對應一個具名測試，且曾於 RED 階段因「工作流檔案不存在」失敗。
+2. `actionlint` 零錯誤；既有 777 測試維持全綠。
+3. 推送後以 `gh run watch` 確認 main 事件的真實執行為綠燈，並以匿名 token 驗證 `ghcr.io/s12ryt/tg-ai-chater` 的 tag 清單可讀（Public 映像）。tag / PR 事件未實際觸發，列為剩餘風險。

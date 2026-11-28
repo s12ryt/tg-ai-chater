@@ -17,6 +17,7 @@
 ### 設定與文件
 - `pyproject.toml`（含 `pythonpath=["src"]`、`asyncio_mode="auto"`、coverage 設定）
 - `.env.example`、`.gitignore`、`Dockerfile`、`README.md`、`run.py`
+- `.github/workflows/docker.yml`（第七階段：Docker 映像 CI，pytest 關卡 → 建置 → 推 GHCR）
 - `agent/question.md`（驗收標準）、`agent/項目表.md`、`agent/deep_todos.md`、`agent/memory.md`
 
 ### 原碼（`src/tgbot/`）
@@ -35,6 +36,7 @@
 第三階段（群組記憶）：`test_mention.py`、`test_memory_db.py`、`test_memory.py`、`test_agent_context.py`、`test_group_flow.py`
 第四階段（人格）：`test_persona.py`
 第五階段（用量與串流）：`test_tokens.py`、`test_llm_usage.py`、`test_ctx.py`、`test_stats.py`、`test_system_prompt.py`、`test_stream.py`
+第七階段（Docker CI）：`test_ci_workflow.py`
 
 ## 修改紀錄（非新建）
 
@@ -82,6 +84,7 @@
 | `src/tgbot/core/agent.py` | `_converse` 改為優先呼叫 `stream()`；`last_usage` | 第31、32輪 |
 | `tests/test_ctx.py`、`test_stats.py`、`test_system_prompt.py`、`test_stream.py` | 新建 | 第30~33輪 AC-19 |
 | `agent/memory.md`、`項目表.md`、`deep_todos.md` | 補上 GitHub 發佈紀錄 | 第35輪：發佈至 GitHub |
+| `agent/question.md`、`agent/memory.md`、`項目表.md`、`deep_todos.md` | 補上 Docker 映像 CI 紀錄（question.md 第七階段 AC-20 / D22~D28） | 第36輪：Docker 映像 CI |
 
 ## 刪除紀錄
 
@@ -95,6 +98,9 @@
 - 首次提交拆成 **23 個原子提交**（SEMANTIC + 英文，`feat(scope): …`），測試與實作同提交、依依賴順序（設定 → db → llm → core → mcp → skills → patch → bot → 入口 → 文件）
 - 遠端：`origin` → `https://github.com/s12ryt/tg-ai-chater`（**Public**，使用者確認）；`agent/` 目錄一併納入版控（使用者確認）
 - `.env`、`data/`、`.venv/`、`skills_store/` 由 `.gitignore` 排除；發佈前機密掃描零命中（`.env.example` 與測試中的 token 皆為佔位值）
+- 第 24 個提交 `73895a8 ci: build and push docker image to ghcr`（`.github/workflows/docker.yml` + `tests/test_ci_workflow.py` 同提交）；推送後 GitHub Actions run **46176083176** 全綠（test job 31s：784 個測試在 Linux runner 通過；docker job 1m35s）
+- 映像：`ghcr.io/s12ryt/tg-ai-chater`，目前標籤 `main`、`sha-73895a8`；匿名 token 查 `/v2/s12ryt/tg-ai-chater/tags/list` 回 200 → 套件繼承 repo 的 Public，可匿名 `docker pull`
+- 工作流無 `paths-ignore`，`agent/` 的文件提交也會觸發重建並覆蓋 `main` 標籤（文件提交本身不改程式碼，重建結果相同）
 
 ## 注意事項
 
@@ -111,3 +117,6 @@
 - `llm/*` 的對外介面（`complete(system=…)`、`stream(system=…)`）由 agent、側寫、補丁共用；改簽名時必須跑 `tests/test_system_prompt.py`（真實 client + MockTransport 接上 agent），假 LLM 抓不到簽名不一致
 - 串流以 `stream_options.include_usage` 取精準用量；上游 400 時自動退回不帶 `stream_options` 重試，該次用量標「估」
 - 上下文總量存在 `bot_settings.context_limit`，由管理員 `/ctx set <N>` 設定；未設定時統計列顯示「未設定」
+- 本機沒有 `docker` 指令：工作流語法以 `actionlint`（repo 根目錄）驗證，真實建置結果看 GitHub Actions run
+- `.github/workflows/docker.yml` 檔頭的行號標註由 `test_ci_workflow.py` 驗證（AC-20.9），改動行數時須同步更新檔頭
+- `pyproject.toml` 的 addopts 已含 `-q`，指令列不要再加 `-q`（會變 `-qq` 而不印摘要行）

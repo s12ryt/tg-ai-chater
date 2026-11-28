@@ -148,6 +148,23 @@
 
 設定骨架 → `config` → `db`（schema / repositories / observations） → `llm`（型別與基礎 / 兩個 client） → `core`（auth / errors / mention） → `mcp`（spec+validate / manager+registry+hub） → `skills` → `core`（agent / memory） → `patch`（differ / applier+reloader / author） → `bot`（service / usage+stats / app） → `run.py` + `Dockerfile` → 文件。`test_parser_guard.py` 跨 mcp / skills / patch 三層，掛在 `patch/differ.py` 的提交。
 
+## 第七階段：Docker 映像 CI（需求：「做一個自動編譯docker鏡像的actions」）
+
+追問結論：映像發佈到 **GitHub Container Registry**（`ghcr.io`，用內建 `GITHUB_TOKEN`，不加 secret）；觸發 **push main + `v*` tag + PR**（PR 只建置不推送）；建置前**先跑 pytest**。驗收標準見 question.md 第七階段（AC-20.1~20.9）。
+
+| 輪 | 任務 | 狀態 |
+| --- | --- | --- |
+| 36 | RED：`tests/test_ci_workflow.py` 7 個結構測試，因工作流檔不存在全部 `FileNotFoundError`。GREEN：`.github/workflows/docker.yml`（75 行，檔頭標註各段行號）。`actionlint` v1.7.12 零錯誤；全套 **784 passed**。提交 `73895a8 ci: build and push docker image to ghcr` 並推送；GitHub Actions run **46176083176** 全綠（test job 31s，784 測試在 Linux runner 通過；docker job 1m35s）；`ghcr.io/s12ryt/tg-ai-chater` 標籤 `main`、`sha-73895a8`，匿名查詢回 200（Public） | 完成 |
+
+### Docker CI 設計要點
+
+- 兩個 job：`test`（checkout → setup-python 3.11 → `pip install -e ".[dev]"` → `python -m pytest`）→ `docker`（`needs: test`），測試不過就不建置
+- 權限最小化：頂層 `contents: read`，只有 `docker` job 加 `packages: write`；`test` job 不碰 `secrets`
+- PR 閘門：`login` 步驟加 `if: github.event_name != 'pull_request'`，`build-push` 的 `push` 同條件 → PR 絕不登入、絕不推送
+- 標籤規則（`docker/metadata-action`，`flavor: latest=false`）：`type=ref,event=branch`（main → `main`）、`type=semver`（`{{version}}` / `{{major.minor}}`）、`type=sha`（`sha-<短雜湊>`）、`type=raw,value=latest` 僅 `github.ref_type == 'tag'` 時啟用
+- 快取：`cache-from: type=gha`、`cache-to: type=gha,mode=max`；併發 `docker-${{ github.ref }}` + `cancel-in-progress`，同分支連推只留最新
+- action 一律釘主版本：`actions/checkout@v7`、`actions/setup-python@v7`、`docker/setup-buildx-action@v4`、`docker/login-action@v4`、`docker/metadata-action@v6`、`docker/build-push-action@v7`（撰寫時皆為最新主版本，node24）
+
 ## 測試揭露並修復的正式程式缺陷
 
 
@@ -177,6 +194,8 @@
 - 熱重載對已被其他模組 `from x import y` 綁定的符號不生效，屬 Python `importlib.reload` 固有限制；骨架模組已明確回報「需重啟」而非假裝生效
 - `core/profile.py` 兩條分支（LLM 回空字串時的提早返回）未覆蓋，coverage 91%
 - 群組旁觀會對每則訊息寫入一筆 observation，長期在高流量群組需人工清理（`clear_observations` 已提供，尚未接 TG 指令）
+- Docker CI 僅 `push main` 事件實際跑過（run 46176083176）；`v*` tag（semver 標籤與 `latest`）與 PR（只建置不推送）事件未實際觸發，僅由 `test_ci_workflow.py` 結構測試保證
+- `.github/workflows/docker.yml` 檔頭的行號標註由測試驗證，改動行數時須手動同步；每次 push main 都會重建映像（約 2 分鐘）
 
 ## 未納入範圍（question.md 已排除）
 
