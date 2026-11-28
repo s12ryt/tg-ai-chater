@@ -19,6 +19,7 @@ from ..llm import ChatMessage
 PERSON_SYSTEM = (
     "你是對話記錄的觀察者。根據既有印象與最近發言，更新對這個人的側寫。"
     "只寫三到五句繁體中文，描述說話風格、關注話題與明顯偏好。"
+    "開頭先寫出這個人的名字，後面才接描述，這樣群裡才分得出側寫屬於誰。"
     "不要逐條複述發言，不要臆測隱私，不要加標題或項目符號。"
 )
 VIBE_SYSTEM = (
@@ -60,7 +61,10 @@ async def refresh_person(
     pending: int,
 ) -> bool:
     """更新某人在本群的側寫；LLM 無產出時不寫入也不推進游標。"""
-    body = f"現有印象：{old.summary if old else _NONE}\n\n最近發言：\n{transcript(rows)}"
+    body = (
+        f"現有印象：{old.summary if old else _NONE}\n\n"
+        f"最近發言：\n{transcript(rows, with_name=True)}"
+    )
     summary = await ask(llm, PERSON_SYSTEM, body)
     if not summary:
         return False

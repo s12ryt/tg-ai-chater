@@ -34,6 +34,7 @@ from ..patch.differ import DiffError
 from ..patch.reloader import reload_modules
 from ..skills.loader import load_from_bytes, load_from_text
 from ..skills.parser import ParsedSkill, SkillParseError
+from .gate import allowed
 from .stats import stats_line
 from .usage import MCP_EXAMPLE, SKILL_EXAMPLE
 
@@ -80,9 +81,19 @@ class BotService:
     def help_text(self) -> str:
         return START
 
-    async def chat(self, chat_id: int, user_id: int | None, text: str) -> str:
+    def may_join(self, user_id: int | None) -> bool:
+        """只有設定的管理員能把機器人拉進群組；沒設名單就誰都不行。"""
+        return allowed(user_id, self._settings.admin_ids)
+
+    async def chat(self, chat_id: int, user_id: int | None, text: str, name: str = "") -> str:
         require(self._settings, user_id, Action.CHAT)
-        answer = await self._agent.handle(chat_id, text, context=await self._context(chat_id, user_id))
+        answer = await self._agent.handle(
+            chat_id,
+            text,
+            context=await self._context(chat_id, user_id, name),
+            speaker=name,
+            speaker_id=user_id,
+        )
         usage = getattr(self._agent, "last_usage", None)
         if usage is None:
             return answer
@@ -96,12 +107,12 @@ class BotService:
         except Exception:
             return None
 
-    async def _context(self, chat_id: int, user_id: int | None) -> str:
+    async def _context(self, chat_id: int, user_id: int | None, name: str = "") -> str:
         """取印象記憶；記憶元件缺席或失效時降級為無記憶對話。"""
         if self._memory is None or user_id is None:
             return ""
         try:
-            return await self._memory.context_for(chat_id=chat_id, user_id=user_id)
+            return await self._memory.context_for(chat_id=chat_id, user_id=user_id, name=name)
         except Exception:
             return ""
 

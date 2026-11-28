@@ -17,6 +17,7 @@ from ..skills.injector import build_system_prompt
 from ..skills.parser import ParsedSkill
 from ..db.history import add_message, get_history
 from .persona import PERSONA
+from .speaker import stamp, voiced
 from .usage import Usage, accumulate
 
 MAX_ROUNDS = 8
@@ -58,12 +59,29 @@ class ChatAgent:
         self._max_rounds = max_rounds
         self.last_usage: Usage | None = None
 
-    async def handle(self, chat_id: int, text: str, *, context: str = "") -> str:
+    async def handle(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        context: str = "",
+        speaker: str = "",
+        speaker_id: int | None = None,
+    ) -> str:
         if not text or not text.strip():
             return _BLANK
-        await add_message(self._conn, chat_id, "user", text, max_history=self._max_history)
+        await add_message(
+            self._conn,
+            chat_id,
+            "user",
+            text,
+            payload=stamp(speaker, speaker_id),
+            max_history=self._max_history,
+        )
         rows = await get_history(self._conn, chat_id, limit=self._max_history)
-        history = [ChatMessage(role=r.role, content=r.content) for r in rows]
+        history = [
+            ChatMessage(role=r.role, content=voiced(r.role, r.content, r.payload)) for r in rows
+        ]
         system = build_system_prompt(text, self._skills(), base=PERSONA)
         if context and context.strip():
             system = f"{system}\n\n{context.strip()}"

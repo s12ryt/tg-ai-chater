@@ -24,7 +24,7 @@ class FakeService:
     def help_text(self):
         return "HELP"
 
-    async def chat(self, chat_id, uid, text):
+    async def chat(self, chat_id, uid, text, name=""):
         self._check("chat", (chat_id, uid, text))
         return "聊天回覆"
 
@@ -87,18 +87,28 @@ class FakeMessage:
         self.document = document
         self.entities = None
         self.reply_to_message = None
+        self.is_topic_message = False
+        self.message_thread_id = None
         self.sent: list[tuple[str, object]] = []
 
     async def answer(self, text, reply_markup=None):
+        self.sent.append((text, reply_markup))
+
+    async def reply(self, text, reply_markup=None):
         self.sent.append((text, reply_markup))
 
 
 class FakeBot:
     def __init__(self, uid=777, username="MyChatBot"):
         self._me = type("M", (), {"id": uid, "username": username})()
+        self.actions: list[int] = []
 
     async def me(self):
         return self._me
+
+    async def send_chat_action(self, chat_id, action, message_thread_id=None, **kw):
+        self.actions.append(chat_id)
+        return True
 
 
 class FakeQuery:
@@ -166,63 +176,63 @@ async def _long():
 class TestMcpRouting:
     async def test_add_passes_payload(self, router, service):
         msg = FakeMessage()
-        await handler(router, "on_mcp")(msg, Command('add {"mcpServers":{}}'))
+        await handler(router, "on_mcp")(msg, Command('add {"mcpServers":{}}'), FakeBot())
         assert service.calls[-1] == ("mcp_add", (11, '{"mcpServers":{}}'))
 
     async def test_list(self, router, service):
-        await handler(router, "on_mcp")(FakeMessage(), Command("list"))
+        await handler(router, "on_mcp")(FakeMessage(), Command("list"), FakeBot())
         assert service.calls[-1][0] == "mcp_list"
 
     async def test_remove_passes_name(self, router, service):
-        await handler(router, "on_mcp")(FakeMessage(), Command("remove git"))
+        await handler(router, "on_mcp")(FakeMessage(), Command("remove git"), FakeBot())
         assert service.calls[-1] == ("mcp_remove", (11, "git"))
 
     async def test_unknown_verb_shows_usage(self, router, service):
         msg = FakeMessage()
-        await handler(router, "on_mcp")(msg, Command("bogus"))
+        await handler(router, "on_mcp")(msg, Command("bogus"), FakeBot())
         assert "用法" in msg.sent[0][0]
         assert service.calls == []
 
     async def test_no_args_shows_usage(self, router):
         msg = FakeMessage()
-        await handler(router, "on_mcp")(msg, Command(None))
+        await handler(router, "on_mcp")(msg, Command(None), FakeBot())
         assert "用法" in msg.sent[0][0]
 
     async def test_permission_denied_message(self, service):
         service.deny = "mcp_add"
         msg = FakeMessage()
-        await handler(build_router(service), "on_mcp")(msg, Command("add {}"))
+        await handler(build_router(service), "on_mcp")(msg, Command("add {}"), FakeBot())
         assert "管理" in msg.sent[0][0]
 
 
 class TestSkillRouting:
     async def test_add_text(self, router, service):
-        await handler(router, "on_skill")(FakeMessage(), Command("add ---\nname: a\n"))
+        await handler(router, "on_skill")(FakeMessage(), Command("add ---\nname: a\n"), FakeBot())
         assert service.calls[-1][0] == "skill_add_text"
 
     async def test_add_url_detected(self, router, service):
-        await handler(router, "on_skill")(FakeMessage(), Command("add https://x.com/s.md"))
+        await handler(router, "on_skill")(FakeMessage(), Command("add https://x.com/s.md"), FakeBot())
         assert service.calls[-1] == ("skill_add_url", (11, "https://x.com/s.md"))
 
     async def test_on_toggle(self, router, service):
-        await handler(router, "on_skill")(FakeMessage(), Command("on git"))
+        await handler(router, "on_skill")(FakeMessage(), Command("on git"), FakeBot())
         assert service.calls[-1] == ("skill_toggle", (11, "git", True))
 
     async def test_off_toggle(self, router, service):
-        await handler(router, "on_skill")(FakeMessage(), Command("off git"))
+        await handler(router, "on_skill")(FakeMessage(), Command("off git"), FakeBot())
         assert service.calls[-1] == ("skill_toggle", (11, "git", False))
 
     async def test_remove(self, router, service):
-        await handler(router, "on_skill")(FakeMessage(), Command("remove git"))
+        await handler(router, "on_skill")(FakeMessage(), Command("remove git"), FakeBot())
         assert service.calls[-1] == ("skill_remove", (11, "git"))
 
     async def test_list(self, router, service):
-        await handler(router, "on_skill")(FakeMessage(), Command("list"))
+        await handler(router, "on_skill")(FakeMessage(), Command("list"), FakeBot())
         assert service.calls[-1][0] == "skill_list"
 
     async def test_usage_when_unknown(self, router):
         msg = FakeMessage()
-        await handler(router, "on_skill")(msg, Command("zzz"))
+        await handler(router, "on_skill")(msg, Command("zzz"), FakeBot())
         assert "用法" in msg.sent[0][0]
 
 
@@ -272,7 +282,7 @@ class TestDocumentRouting:
 class TestPatchRouting:
     async def test_request_attaches_keyboard(self, router, service):
         msg = FakeMessage()
-        await handler(router, "on_patch")(msg, Command("改個東西"))
+        await handler(router, "on_patch")(msg, Command("改個東西"), FakeBot())
         markup = msg.sent[-1][1]
         assert markup is not None
         data = [b.callback_data for row in markup.inline_keyboard for b in row]
@@ -282,23 +292,23 @@ class TestPatchRouting:
     async def test_failed_request_has_no_keyboard(self, router, service):
         service.patch_result = (None, "產生補丁失敗")
         msg = FakeMessage()
-        await handler(router, "on_patch")(msg, Command("改"))
+        await handler(router, "on_patch")(msg, Command("改"), FakeBot())
         assert msg.sent[-1][1] is None
 
     async def test_patch_list_routed(self, router, service):
-        await handler(router, "on_patch")(FakeMessage(), Command("list"))
+        await handler(router, "on_patch")(FakeMessage(), Command("list"), FakeBot())
         assert service.calls[-1][0] == "patch_list"
 
     async def test_request_denied_message(self, service):
         service.deny = "patch_request"
         msg = FakeMessage()
-        await handler(build_router(service), "on_patch")(msg, Command("改"))
+        await handler(build_router(service), "on_patch")(msg, Command("改"), FakeBot())
         assert "管理" in msg.sent[0][0]
 
     async def test_long_preview_split_with_keyboard_on_last(self, router, service):
         service.patch_result = (7, "d" * 9000)
         msg = FakeMessage()
-        await handler(router, "on_patch")(msg, Command("改"))
+        await handler(router, "on_patch")(msg, Command("改"), FakeBot())
         assert len(msg.sent) > 1
         assert msg.sent[-1][1] is not None
         assert all(m[1] is None for m in msg.sent[:-1])

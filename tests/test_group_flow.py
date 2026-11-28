@@ -42,7 +42,7 @@ class FakeAgent:
     def __init__(self):
         self.seen: list[tuple[int, str, str]] = []
 
-    async def handle(self, chat_id, text, *, context=""):
+    async def handle(self, chat_id, text, *, context="", **kw):
         self.seen.append((chat_id, text, context))
         return "回覆"
 
@@ -92,7 +92,7 @@ class TestServiceMemory:
         svc = build(conn, tmp_path, memory=mem, agent=agent)
         assert await svc.chat(GROUP, USER, "嗨") == "回覆"
         assert agent.seen[0][2] == "記憶內容"
-        assert mem.asked == [{"chat_id": GROUP, "user_id": USER}]
+        assert mem.asked == [{"chat_id": GROUP, "user_id": USER, "name": ""}]
 
     async def test_chat_without_memory_sends_empty_context(self, conn, tmp_path):
         agent = FakeAgent()
@@ -143,7 +143,7 @@ class FakeSvc:
         self.calls: list[tuple[str, tuple]] = []
         self.boom = False
 
-    async def chat(self, chat_id, uid, text):
+    async def chat(self, chat_id, uid, text, name=""):
         self.calls.append(("chat", (chat_id, uid, text)))
         return "聊天回覆"
 
@@ -171,6 +171,9 @@ class FakeBot:
     async def me(self):
         return type("Me", (), {"id": BOT_ID, "username": BOT_NAME})()
 
+    async def send_chat_action(self, chat_id, action, message_thread_id=None, **kw):
+        return True
+
 
 class Msg:
     def __init__(
@@ -196,9 +199,14 @@ class Msg:
             if reply_from is not None
             else None
         )
+        self.is_topic_message = False
+        self.message_thread_id = None
         self.sent: list[str] = []
 
     async def answer(self, text, reply_markup=None):
+        self.sent.append(text)
+
+    async def reply(self, text, reply_markup=None):
         self.sent.append(text)
 
 
@@ -284,6 +292,6 @@ class TestAppRouting:
 
     async def test_commands_work_in_group_without_mention(self, router, svc):
         msg = Msg("/mcp list", chat_type="supergroup")
-        await handler(router, "on_mcp")(msg, type("C", (), {"args": "list"})())
+        await handler(router, "on_mcp")(msg, type("C", (), {"args": "list"})(), FakeBot())
         assert svc.kinds() == ["mcp_list"]
         assert msg.sent == ["清單"]

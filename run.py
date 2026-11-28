@@ -14,6 +14,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from tgbot.bot.app import build_dispatcher
+from tgbot.bot.probe import prepare
 from tgbot.bot.service import BotService
 from tgbot.config import load_settings
 from tgbot.core.agent import ChatAgent
@@ -79,6 +80,7 @@ async def main() -> None:
     dispatcher = build_dispatcher(service)
     task = asyncio.create_task(refresh())
     try:
+        log.info(await prepare(bot))
         await dispatcher.start_polling(bot)
     finally:
         task.cancel()

@@ -5,7 +5,8 @@
 2. _spans               L45  找出屬於本機器人的 mention 片段（含 offset 錯位 fallback）
 3. _strip               L70  剝除 @名稱並整理空白，保留換行
 4. classify             L82  純函式判定（AC-14.1 ~ 14.10）
-5. classify_message     L108 從 Telegram 訊息物件攤平後交給 classify
+5. body_of              L106 取訊息文字：text 優先，退回 caption（圖片／貼圖／語音）
+6. classify_message     L112 從 Telegram 訊息物件攤平後交給 classify
 """
 
 from __future__ import annotations
@@ -103,16 +104,26 @@ def classify(
     return Decision(Trigger.AMBIENT, body)
 
 
+def body_of(message: Any) -> str:
+    """訊息文字：純文字取 text，圖片／貼圖／語音／影片取 caption。"""
+    return getattr(message, "text", None) or getattr(message, "caption", None) or ""
+
+
 def classify_message(
     message: Any, *, bot_id: int | None = None, bot_username: str = ""
 ) -> Decision:
-    """從 Telegram 訊息物件取出判定所需欄位（不依賴 aiogram 型別）。"""
+    """從 Telegram 訊息物件取出判定所需欄位（不依賴 aiogram 型別）。
+
+    圖片、貼圖、語音、影片的文字落在 caption，沒讀到就會整則訊息被丟棄。
+    """
     parent = getattr(message, "reply_to_message", None)
     author = getattr(parent, "from_user", None) if parent else None
     return classify(
         chat_type=getattr(getattr(message, "chat", None), "type", ""),
-        text=getattr(message, "text", None),
-        entities=getattr(message, "entities", None) or (),
+        text=body_of(message),
+        entities=getattr(message, "entities", None)
+        or getattr(message, "caption_entities", None)
+        or (),
         reply_to_bot=bot_id is not None and getattr(author, "id", None) == bot_id,
         bot_username=bot_username,
         bot_id=bot_id,

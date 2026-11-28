@@ -85,7 +85,7 @@ async def test_agent_accumulates_usage_across_tool_rounds(no_db):
 class FakeAgent:
     last_usage = None
 
-    async def handle(self, chat_id, text, *, context=""):
+    async def handle(self, chat_id, text, *, context="", **kw):
         return "答案"
 
 

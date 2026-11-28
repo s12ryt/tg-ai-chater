@@ -63,7 +63,7 @@ class FakeAgent:
         self.seen: list[tuple[int, str]] = []
         self.contexts: list[str] = []
 
-    async def handle(self, chat_id, text, *, context=""):
+    async def handle(self, chat_id, text, *, context="", **kw):
         self.seen.append((chat_id, text))
         self.contexts.append(context)
         return self.reply

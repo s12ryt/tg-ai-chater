@@ -30,11 +30,12 @@ BUDGET = 1200
 GROUPS = 3
 TITLES = (
     "# 這個群的氛圍",
-    "# 關於這位使用者（本群）",
-    "# 關於這位使用者（其他群累積）",
-    "# 這位使用者最近說過",
+    "# 關於 {who}（本群）",
+    "# 關於 {who}（其他群累積）",
+    "# {who} 最近說過",
 )
 _GAP = "\n\n"
+_ANON = "這位使用者"
 
 
 class MemoryKeeper:
@@ -123,7 +124,7 @@ class MemoryKeeper:
             pending=pending,
         )
 
-    async def context_for(self, *, chat_id: int, user_id: int) -> str:
+    async def context_for(self, *, chat_id: int, user_id: int, name: str = "") -> str:
         """組出要併入 system prompt 的記憶文字；無記憶回空字串。"""
         rows = await recent_observations(
             self._conn, chat_id, user_id=user_id, limit=self._recent
@@ -132,11 +133,13 @@ class MemoryKeeper:
             await self._summary(Scope.VIBE, chat_id, 0),
             await self._summary(Scope.CHAT, chat_id, user_id),
             await self._summary(Scope.GLOBAL, 0, user_id),
-            transcript(rows),
+            transcript(rows, with_name=True),
         )
+        who = name.strip() or _ANON
         out: list[str] = []
         used = 0
-        for title, body in zip(TITLES, bodies):
+        for raw, body in zip(TITLES, bodies):
+            title = raw.format(who=who)
             if not body:
                 continue
             piece = f"{title}\n{body}"

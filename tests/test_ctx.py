@@ -26,10 +26,21 @@ class FakeSettings:
 class FakeMessage:
     def __init__(self, uid=1):
         self.from_user = SimpleNamespace(id=uid) if uid is not None else None
+        self.chat = SimpleNamespace(id=-100, type="supergroup")
+        self.is_topic_message = False
+        self.message_thread_id = None
         self.sent = []
 
     async def answer(self, text, **kwargs):
         self.sent.append(text)
+
+    async def reply(self, text, **kwargs):
+        self.sent.append(text)
+
+
+class FakeBot:
+    async def send_chat_action(self, chat_id, action, message_thread_id=None, **kw):
+        return True
 
 
 class FakeService:
@@ -107,12 +118,12 @@ async def test_ctx_requires_admin(conn):
 async def test_router_routes_ctx_subcommands():
     svc = FakeService()
     msg = FakeMessage()
-    await handler("on_ctx", svc)(msg, SimpleNamespace(args=""))
-    await handler("on_ctx", svc)(msg, SimpleNamespace(args="set 128000"))
+    await handler("on_ctx", svc)(msg, SimpleNamespace(args=""), FakeBot())
+    await handler("on_ctx", svc)(msg, SimpleNamespace(args="set 128000"), FakeBot())
     assert svc.calls == [("show", 1), ("set", 1, "128000")]
 
 
 async def test_router_rejects_unknown_verb_with_usage():
     msg = FakeMessage()
-    await handler("on_ctx", FakeService())(msg, SimpleNamespace(args="magic"))
+    await handler("on_ctx", FakeService())(msg, SimpleNamespace(args="magic"), FakeBot())
     assert "用法" in msg.sent[-1] and "問題" in msg.sent[-1]
