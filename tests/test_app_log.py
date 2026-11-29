@@ -71,10 +71,16 @@ class LogSvc:
         self.answer = answer
         self._denied = denied
 
-    async def chat(self, chat_id: int, user_id: int | None, text: str, name: str = "") -> str:
+    async def chat(self, chat_id: int, user_id: int | None, text: str, name: str = "", **kw) -> str:
         if self._denied:
             raise PermissionDenied(Action.MANAGE)
         return self.answer
+
+    async def open_session(self, *args, **kwargs) -> str:
+        return ""
+
+    async def anchor(self, *args, **kwargs) -> None:
+        return None
 
     async def observe(self, *args: Any, **kwargs: Any) -> bool:
         return True

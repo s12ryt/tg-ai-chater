@@ -1,7 +1,7 @@
 """群組觸發判定：被 @ 或被回覆才回話，其餘視為旁觀（AC-14）。
 
 功能實作位置：
-1. Trigger / Decision   L20  判定結果型別（should_reply / is_ambient）
+1. Trigger / Decision   L20  判定結果型別（should_reply / is_ambient / reply_to_bot）
 2. _spans               L45  找出屬於本機器人的 mention 片段（含 offset 錯位 fallback）
 3. _strip               L70  剝除 @名稱並整理空白，保留換行
 4. classify             L82  純函式判定（AC-14.1 ~ 14.10）
@@ -33,6 +33,7 @@ class Trigger(str, Enum):
 class Decision:
     trigger: Trigger
     text: str
+    reply_to_bot: bool = False
 
     @property
     def should_reply(self) -> bool:
@@ -96,12 +97,12 @@ def classify(
     body = text or ""
     spans = _spans(body, entities, _handle(bot_username), bot_id)
     if chat_type == _PRIVATE:
-        return Decision(Trigger.PRIVATE, _strip(body, spans))
+        return Decision(Trigger.PRIVATE, _strip(body, spans), reply_to_bot=reply_to_bot)
     if spans:
-        return Decision(Trigger.MENTION, _strip(body, spans))
+        return Decision(Trigger.MENTION, _strip(body, spans), reply_to_bot=reply_to_bot)
     if reply_to_bot:
-        return Decision(Trigger.REPLY, _strip(body, ()))
-    return Decision(Trigger.AMBIENT, body)
+        return Decision(Trigger.REPLY, _strip(body, ()), reply_to_bot=True)
+    return Decision(Trigger.AMBIENT, body, reply_to_bot=reply_to_bot)
 
 
 def body_of(message: Any) -> str:

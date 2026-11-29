@@ -143,9 +143,15 @@ class FakeSvc:
         self.calls: list[tuple[str, tuple]] = []
         self.boom = False
 
-    async def chat(self, chat_id, uid, text, name=""):
+    async def chat(self, chat_id, uid, text, name="", **kw):
         self.calls.append(("chat", (chat_id, uid, text)))
         return "聊天回覆"
+
+    async def open_session(self, *args, **kwargs):
+        return ""
+
+    async def anchor(self, *args, **kwargs):
+        return None
 
     async def observe(self, chat_id, uid, name, text):
         if self.boom:

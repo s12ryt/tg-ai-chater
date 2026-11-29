@@ -1,11 +1,12 @@
 """aiogram 掛載層：把 BotService 接到 Telegram 事件。
 
 功能實作位置：
-- _send() / _reply()  : 唯一發送出口；沒發言權只留 log（AC-8.7 分段送出）
+- _send() / _reply()  : 唯一發送出口；沒發言權只留 log（AC-8.7 分段送出）；蒐集送出的訊息供 session 綁定（AC-31）
 - _display()          : 發話者名稱
+- _vanished()         : 帶無痕前綴就整則丟掉，只留一行不含內容的 log（AC-27）
 - _observe()          : 群組旁觀累積，失敗不中斷 polling（AC-17.9）
 - _thinking()         : 等模型期間持續送 typing，慢模型不會看起來像沒反應
-- build_router()      : 建立所有 handler（AC-8.1 ~ 8.8、AC-17.6 ~ 17.8、AC-19.4）
+- build_router()      : 建立所有 handler（AC-8.1 ~ 8.8、AC-17.6 ~ 17.8、AC-19.4、AC-30）
 - on_membership()     : 只有管理員能拉機器人進群，否則說一聲就退出（AC-22）
 - _trace()            : 每則訊息綁一個追蹤碼，讓 log 串得起來（AC-25.15）
 - _denied()           : 權限被拒時記下是誰、想做什麼（AC-25.13）
@@ -33,10 +34,11 @@ from aiogram.types import (
 )
 
 from ..core.auth import PermissionDenied, describe_denial
-from ..core.mention import body_of, classify_message
+from ..core.mention import Trigger, body_of, classify_message
+from ..core.privacy import PREFIX, hidden
 from ..core.trace import traced
 from .gate import joined, refusal
-from .journal import answered, heard
+from .journal import answered, heard, ignored
 from .service import BotService
 from .text import callback_data, chunk, parse_callback
 from .unknown import explain, kind_of
@@ -48,6 +50,7 @@ log = logging.getLogger("tgbot")
 _MUTED = "無法在 chat=%s 發言（%s）；私人群組請確認機器人未被限制發言，或把它設為管理員。"
 _NO_TYPING = "chat=%s 無法顯示輸入中狀態（%s）；仍會照常回覆。"
 _UNREAD = "chat=%s 收到還讀不了的 %s（%s），沒有回覆。"
+_UNASKED = "chat=%s 收到沒點名的檔案（%s），沒有回覆。"
 _UNINVITED = "chat=%s 由非管理員 user=%s 拉進來，已自動退出。"
 _FALLBACK = "chat=%s 回覆串失敗，改普通發送（%s）。"
 _PARTS = "chat=%s 回覆在第 %s/%s 段中斷，前面已送出 %s 段。"
@@ -56,33 +59,41 @@ _TYPING = "typing"
 _BEAT = 4.0
 
 
-async def _send(message: Message, text: str, *, quote: bool = False, **extra: Any) -> bool:
+async def _send(
+    message: Message, text: str, *, quote: bool = False, out: list | None = None, **extra: Any
+) -> bool:
     """唯一發送出口。quote 用 Telegram 回覆串起原訊息；原訊息被刪就退回普通發送。
 
     群組限制機器人發言時 Telegram 會回錯，留下 log 而不是讓 handler 整個爆掉。
+    送出的訊息物件蒐集到 out，之後才知道這則回覆屬於哪個 session（AC-31）。
     """
     if quote:
         try:
-            await message.reply(text, **extra)
+            sent = await message.reply(text, **extra)
+            if out is not None and sent is not None:
+                out.append(sent)
             return True
         except TelegramAPIError as exc:
             log.info(_FALLBACK, message.chat.id, exc)
     try:
-        await message.answer(text, **extra)
+        sent = await message.answer(text, **extra)
     except TelegramAPIError as exc:
         log.warning(_MUTED, message.chat.id, exc)
         return False
+    if out is not None and sent is not None:
+        out.append(sent)
     return True
 
 
-async def _reply(message: Message, text: str) -> int:
-    """分段送出並回傳成功送出的段數；第一段串起使用者那則訊息，群組裡才看得出在回誰。"""
+async def _reply(message: Message, text: str) -> tuple[int, list[Message]]:
+    """分段送出並回傳成功送出的段數與訊息物件；第一段串起使用者那則訊息，群組裡才看得出在回誰。"""
     parts = list(chunk(text))
+    sent: list[Message] = []
     for index, part in enumerate(parts):
-        if not await _send(message, part, quote=index == 0):
+        if not await _send(message, part, quote=index == 0, out=sent):
             log.info(_PARTS, message.chat.id, index + 1, len(parts), index)
-            return index
-    return len(parts)
+            return index, sent
+    return len(parts), sent
 
 
 def _display(user: Any) -> str:
@@ -103,6 +114,15 @@ def _uid(message: Message) -> int | None:
 def _denied(chat_id: int | None, uid: int | None, exc: PermissionDenied) -> None:
     """權限被拒只留 log；使用者照樣收到說明文字。"""
     log.info(_DENIED, chat_id, uid, exc.action.value)
+
+
+def _vanished(service: BotService, message: Message, decision: Any, uid: int | None) -> bool:
+    """帶無痕前綴就整則丟掉：不送模型、不寫歷史也不寫旁觀，只留一行 log（AC-27）。"""
+    mark = getattr(service, "privacy_prefix", PREFIX)
+    if not (hidden(decision.text, mark) or hidden(body_of(message), mark)):
+        return False
+    log.info(ignored(chat_id=message.chat.id, user_id=uid))
+    return True
 
 
 async def _observe(service: BotService, message: Message, uid: int | None) -> None:
@@ -163,17 +183,18 @@ async def _thinking(bot: Bot, message: Message) -> AsyncIterator[None]:
 def build_router(service: BotService) -> Router:
     router = Router()
 
-    async def guarded(message: Message, coro, bot: Bot) -> None:
+    async def guarded(message: Message, coro, bot: Bot) -> list[Message]:
         started = time.perf_counter()
         try:
             async with _thinking(bot, message):
                 answer = await coro
-            parts = await _reply(message, answer)
+            parts, sent = await _reply(message, answer)
         except PermissionDenied as exc:
             _denied(message.chat.id, _uid(message), exc)
             await _reply(message, describe_denial(exc.action))
-            return
+            return []
         log.info(answered(ms=round((time.perf_counter() - started) * 1000), parts=parts))
+        return sent
 
     @router.message(Command("start"))
     async def on_start(message: Message) -> None:
@@ -268,6 +289,14 @@ def build_router(service: BotService) -> Router:
 
     @router.message(F.document)
     async def on_document(message: Message, bot: Bot) -> None:
+        """群組裡沒被點名的檔案不出聲；被點名才檢查並安裝（AC-30）。"""
+        me = await bot.me()
+        decision = classify_message(
+            message, bot_id=me.id, bot_username=me.username or ""
+        )
+        if decision.is_ambient:
+            log.info(_UNASKED, message.chat.id, decision.trigger.name)
+            return
         doc = message.document
         uid = message.from_user.id if message.from_user else None
         reject = file_reject(
@@ -287,6 +316,8 @@ def build_router(service: BotService) -> Router:
         decision = classify_message(
             message, bot_id=me.id, bot_username=me.username or ""
         )
+        if _vanished(service, message, decision, uid):
+            return
         if decision.is_ambient:
             await _observe(service, message, uid)
             return
@@ -302,7 +333,21 @@ def build_router(service: BotService) -> Router:
         )
         if decision.text:
             name = _display(message.from_user)
-            await guarded(message, service.chat(message.chat.id, uid, decision.text, name), bot)
+            chat_id = message.chat.id
+            parent = getattr(message, "reply_to_message", None) if decision.reply_to_bot else None
+            sid = await service.open_session(
+                chat_id,
+                uid,
+                private=decision.trigger is Trigger.PRIVATE,
+                reply_to=getattr(parent, "message_id", None) if parent else None,
+                key=f"{chat_id}:{getattr(message, 'message_id', 0)}",
+            )
+            sent = await guarded(
+                message,
+                service.chat(chat_id, uid, decision.text, name, session_id=sid),
+                bot,
+            )
+            await service.anchor(chat_id, [m.message_id for m in sent], sid, uid)
         else:
             await _reply(message, CALLED_WITHOUT_TEXT)
 

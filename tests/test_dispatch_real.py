@@ -61,9 +61,15 @@ class FakeSvc:
     def __init__(self) -> None:
         self.calls: list[tuple[str, Any]] = []
 
-    async def chat(self, chat_id, user_id, text, name=""):
+    async def chat(self, chat_id, user_id, text, name="", **kw):
         self.calls.append(("chat", text))
         return "聊天回覆"
+
+    async def open_session(self, *args, **kwargs):
+        return ""
+
+    async def anchor(self, *args, **kwargs):
+        return None
 
     async def observe(self, chat_id, user_id, name, text):
         self.calls.append(("observe", text))

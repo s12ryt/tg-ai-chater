@@ -107,12 +107,18 @@ class SlowSvc:
         self.seen: list[str] = []
         self._deny = deny
 
-    async def chat(self, chat_id: int, user_id: int | None, text: str, name: str = "") -> str:
+    async def chat(self, chat_id: int, user_id: int | None, text: str, name: str = "", **kw) -> str:
         if self._deny:
             raise PermissionDenied(Action.CHAT)
         await asyncio.sleep(0.01)
         self.chats.append(text)
         return "好啊"
+
+    async def open_session(self, *args, **kwargs) -> str:
+        return ""
+
+    async def anchor(self, *args, **kwargs) -> None:
+        return None
 
     async def observe(self, chat_id: int, user_id: int | None, who: str, text: str) -> None:
         self.seen.append(text)

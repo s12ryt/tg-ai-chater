@@ -1,12 +1,16 @@
 """Telegram 指令的純邏輯層（不依賴 aiogram，可直接測試）。
 
 功能實作位置：
-- BotService.chat / start_text / help_text : 對話與說明（AC-8.1 / 8.2）；chat 附用量統計列（AC-19.5）
+- BotService.chat / start_text / help_text : 對話與說明（AC-8.1 / 8.2）；chat 附用量統計列（AC-19.5），歷史依 session 隔離（AC-31-C.3）
+- BotService.open_session                 : 判定這則訊息屬於哪個 session：私聊連續、同人回覆接續、他人回覆只引述那一則（AC-31-C.4）
+- BotService.anchor                       : 把送出的回覆綁到 session，之後被回覆才接得回去（AC-31-C.5）
 - BotService.recall                        : 上一輪載入的記憶明細（AC-25.2 / 25.3）；chat 另印歷史與模型用量（AC-25.4 / 25.5），讀記憶失敗留 warning（AC-25.10）
 - BotService.mcp_add / mcp_list / mcp_remove : MCP 管理（AC-8.3）
 - BotService.skill_* / active_skills        : Skill 管理與注入來源（AC-8.4）
 - BotService.patch_request / patch_decide / patch_list : 補丁流程與核准（AC-8.5 / 8.6）
 - BotService.ctx_show / ctx_set             : 上下文總量設定（AC-19.4）
+- BotService.privacy_prefix                 : 無痕前綴，空字串代表停用（AC-27.1）
+- BotService.observe                        : 群組旁觀；機器人自己的回覆記成「機器人（回某人）」，且不替機器人做個人側寫（AC-29C.8 / 29C.9）
 """
 
 from __future__ import annotations
@@ -19,6 +23,10 @@ from ..config import Settings
 from ..core.auth import Action, require
 from ..core.errors import detail, listing, not_found
 from ..core.memory import Recall
+from ..core.speaker import TO
+from ..core.session import resolve
+from ..db.bot_messages import bind, target_of
+from ..db.history import seed
 from ..db.models import PatchState
 from ..db.patches import (
     PatchStateError,
@@ -44,6 +52,9 @@ from .usage import MCP_EXAMPLE, SKILL_EXAMPLE
 
 log = logging.getLogger("tgbot")
 _NO_MEMORY_DB = "chat=%s user=%s 讀記憶失敗，這輪改用無記憶對話（%s）。"
+_NO_ANCHOR = "chat=%s session=%s 綁定失敗，這則回覆無法被接續（%s）。"
+_BOT_ID = 0
+_BOT_NAME = "機器人"
 PREVIEW = 2500
 START = (
     "我是 AI 對話機器人，直接傳訊息就能聊天。\n\n"
@@ -57,7 +68,7 @@ START = (
     "/patch list — 查看補丁紀錄\n"
     "/ctx set <正整數> — 設定上下文總量（tokens）\n"
     "/ctx — 查看上下文總量\n\n"
-    "也可以直接上傳 .md 或 .zip 當作技能。"
+    "也可以直接上傳 .md 或 .zip 當作技能；群組裡要在訊息中 @我 才會安裝。"
 )
 
 
@@ -91,11 +102,18 @@ class BotService:
         """只有設定的管理員能把機器人拉進群組；沒設名單就誰都不行。"""
         return allowed(user_id, self._settings.admin_ids)
 
+    @property
+    def privacy_prefix(self) -> str:
+        """無痕前綴；空字串代表停用（AC-27.1）。"""
+        return self._settings.privacy_prefix
+
     def recall(self) -> Recall:
         """上一輪載入了哪些記憶；記憶元件缺席就當作沒有。"""
         return getattr(self._memory, "last_recall", None) or Recall()
 
-    async def chat(self, chat_id: int, user_id: int | None, text: str, name: str = "") -> str:
+    async def chat(
+        self, chat_id: int, user_id: int | None, text: str, name: str = "", *, session_id: str = ""
+    ) -> str:
         require(self._settings, user_id, Action.CHAT)
         context = await self._context(chat_id, user_id, name)
         log.info(recalled("", user_id=user_id, **vars(self.recall())))
@@ -105,6 +123,7 @@ class BotService:
             context=context,
             speaker=name,
             speaker_id=user_id,
+            session_id=session_id,
         )
         rows, people = getattr(self._agent, "last_history", (0, 0))
         log.info(history("", rows=rows, speakers=people))
@@ -117,9 +136,36 @@ class BotService:
                 rounds=getattr(self._agent, "last_rounds", 0),
             )
         )
+        who = name.strip()
+        label = f"{_BOT_NAME}{TO.format(name=who)}" if who else _BOT_NAME
+        await self.observe(chat_id, _BOT_ID, label, answer, profile=False)
         if usage is None:
             return answer
         return f"{answer}\n\n{stats_line(usage, await self.context_limit())}"
+
+    async def open_session(
+        self, chat_id: int, user_id: int | None, *, private: bool, reply_to: int | None, key: str
+    ) -> str:
+        """私聊沿用同一個 session；群組每則新開，只有回覆到機器人自己的訊息才接回去。
+
+        別人回覆機器人給 A 的那則：B 開新 session，只把那一則引述進來（AC-31-C.4）。
+        """
+        target = None if private or reply_to is None else await target_of(self._conn, chat_id, reply_to)
+        sid, needs = resolve(private=private, uid=user_id, target=target, key=key)
+        if needs and target is not None and target.row_id:
+            await seed(self._conn, target.row_id, sid)
+        return sid
+
+    async def anchor(
+        self, chat_id: int, message_ids: list[int], session_id: str, user_id: int | None
+    ) -> None:
+        """把送出的回覆綁到 session；沒送出去、私聊或失敗都不影響回覆本身。"""
+        if not session_id or user_id is None or not message_ids:
+            return
+        try:
+            await bind(self._conn, chat_id, message_ids, session_id, user_id)
+        except Exception as exc:
+            log.warning(_NO_ANCHOR, chat_id, session_id, exc)
 
     async def context_limit(self) -> int | None:
         """讀上下文總量設定；未設定或讀取失敗回 None，不得中斷對話。"""
@@ -140,14 +186,19 @@ class BotService:
             return ""
 
     async def observe(
-        self, chat_id: int, user_id: int | None, name: str, text: str
+        self, chat_id: int, user_id: int | None, name: str, text: str, *, profile: bool = True
     ) -> bool:
-        """累積群組旁觀發言，永不回覆、永不拋例外（AC-17.3 / 17.9）。"""
+        """累積群組旁觀發言，永不回覆、永不拋例外（AC-17.3 / 17.9）。
+
+        profile=False 只有機器人自己的回覆會用；預設路徑不提這個參數，
+        舊的記憶元件照樣接得住（AC-29C.8）。
+        """
         if self._memory is None or user_id is None:
             return False
+        off = {} if profile else {"profile": False}
         try:
             return await self._memory.observe(
-                chat_id=chat_id, user_id=user_id, name=name, text=text
+                chat_id=chat_id, user_id=user_id, name=name, text=text, **off
             )
         except Exception:
             return False

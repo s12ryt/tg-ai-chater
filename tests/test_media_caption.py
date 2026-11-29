@@ -139,9 +139,15 @@ class CapSvc:
         self.chats: list[str] = []
         self.seen: list[str] = []
 
-    async def chat(self, chat_id, user_id, text, name=""):
+    async def chat(self, chat_id, user_id, text, name="", **kw):
         self.chats.append(text)
         return f"收到：{text}"
+
+    async def open_session(self, *args, **kwargs):
+        return ""
+
+    async def anchor(self, *args, **kwargs):
+        return None
 
     async def observe(self, chat_id, user_id, name, text):
         self.seen.append(text)

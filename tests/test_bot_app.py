@@ -24,9 +24,15 @@ class FakeService:
     def help_text(self):
         return "HELP"
 
-    async def chat(self, chat_id, uid, text, name=""):
+    async def chat(self, chat_id, uid, text, name="", **kw):
         self._check("chat", (chat_id, uid, text))
         return "聊天回覆"
+
+    async def open_session(self, *args, **kwargs):
+        return ""
+
+    async def anchor(self, *args, **kwargs):
+        return None
 
     async def mcp_add(self, uid, payload):
         self._check("mcp_add", (uid, payload))
@@ -163,7 +169,7 @@ class TestBasicCommands:
         assert service.calls[0][0] == "chat"
 
     async def test_long_reply_split_into_parts(self, router, service):
-        service.chat = lambda *a: _long()
+        service.chat = lambda *a, **kw: _long()
         msg = FakeMessage("x")
         await handler(router, "on_text")(msg, FakeBot())
         assert len(msg.sent) > 1
@@ -245,6 +251,9 @@ class TestDocumentRouting:
     class FakeBot:
         def __init__(self, data=b"content"):
             self.data = data
+
+        async def me(self):
+            return type("Me", (), {"id": 777, "username": "MyChatBot"})()
 
         async def download(self, doc):
             import io
