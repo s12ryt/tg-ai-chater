@@ -1,10 +1,11 @@
 """把一次處理的事實組成一行 log。純字串工作，不碰 Telegram、不碰資料庫。
 
-- heard()    L26  收到誰的訊息、在哪個群、為什麼被叫到、說了什麼
-- recalled() L45  記憶載到哪幾塊、共幾字、有沒有被預算裁切
-- history()  L61  這次帶了幾則歷史、裡面有幾個不同說話者
-- modeled()  L66  模型這一趟：耗時、token、工具輪數
-- answered() L72  回覆送出：總耗時、分幾段
+- heard()    L27  收到誰的訊息、在哪個群、為什麼被叫到、說了什麼
+- recalled() L46  記憶載到哪幾塊、共幾字、有沒有被預算裁切
+- history()  L62  這次帶了幾則歷史、裡面有幾個不同說話者
+- modeled()  L67  模型這一趟：耗時、token、工具輪數
+- answered() L73  回覆送出：總耗時、分幾段
+- ignored()  L78  無痕訊息：只記下誰與哪裡，內容一個字都不留
 
 追蹤碼可以明傳；不傳就取目前綁定的碼（core.trace.traced）。
 """
@@ -72,3 +73,9 @@ def modeled(trace: str = "", *, ms: int, tokens: int | None, rounds: int) -> str
 def answered(trace: str = "", *, ms: int, parts: int) -> str:
     """回覆送出。parts 是真正送出去的段數，中斷就會少於總段數。"""
     return f"{_head(trace, '完成')} 耗時={ms}ms 分={parts}段"
+
+
+def ignored(trace: str = "", *, chat_id: int, user_id: int | None) -> str:
+    """無痕訊息。只留誰與哪裡，內容一個字都不能進 log（AC-27.8）。"""
+    who = f"{user_id}" if user_id is not None else _UNKNOWN
+    return f"{_head(trace, '無痕')} chat={chat_id} user={who} 整則忽略，沒進記憶"
