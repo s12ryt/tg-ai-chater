@@ -55,9 +55,10 @@ class TestVoiced:
     def test_user_gets_prefix(self) -> None:
         assert voiced("user", "你好", {"name": "小明"}) == "小明：你好"
 
-    def test_assistant_never_gets_prefix(self) -> None:
-        """機器人自己的話加上名字會讓它以為那是別人說的。"""
-        assert voiced("assistant", "你好", {"name": "小明"}) == "你好"
+    def test_assistant_is_marked_with_its_target(self) -> None:
+        """機器人的話標「回給誰」；用「名字：」會讓它以為那是對方說的（AC-28.2 / 28.4）。"""
+        assert voiced("assistant", "你好", {"name": "小明"}) == "（回小明）你好"
+        assert voiced("assistant", "你好", {"name": "小明"}) != "小明：你好"
 
     def test_no_payload_is_untouched(self) -> None:
         assert voiced("user", "你好", None) == "你好"
