@@ -675,3 +675,289 @@ question 工具追問結果（逐字）：
 ### AC-25 驗收結果
 
 25.1 ~ 25.21 全數通過。對應測試：test_app_log.py（25.1 / 25.4 / 25.6 / 25.13 / 25.15）、test_service_log.py（25.2 / 25.3 / 25.4 / 25.5 / 25.10）、test_agent_log.py（25.5 / 25.11 / 25.12 / 25.17）、test_memory_log.py（25.7 / 25.8 / 25.9）、test_log_setup.py（25.14 / 25.16）；25.18 隱私尺度見 test_app_log.py 的「user=202 小明」與內容前 30 字；25.19 / 25.20 / 25.21 由全套回歸 1032 passed 保障（既有 6 處 log 行為未變）。全套 1032 passed（舊基線 911）。
+
+## 第十三階段：部署環境時間與 $$dfu 無痕（AC-26 / AC-27）
+
+### 使用者需求原話
+- 「添加一個讓llm可以收到部署環境時間的功能(要讓時間可在env控制是使用哪個時區),還有加個隱私功能,訊息最前面戴上"$$dfu"不添加到記憶」
+- 澄清一：「意思就是讓llm看不見,什麼都不要出現在llm那裡」／那一輪上下文要多乾淨 →「nothing」
+- 澄清二：「"給人設 + 時間 + 剝掉前綴的這句話"這些也都不要 又沒有要讓llm回覆」
+
+### AC-26 部署環境時間
+- AC-26.1 每輪對話的 system prompt 都要帶當前時間（不是工具，模型不必自己查）
+- AC-26.2 時區由 BOT_TZ 控制，收 IANA 名稱（例 Asia/Taipei）；未設定時預設 UTC
+- AC-26.3 無效時區名退回 UTC 並留一行 WARNING，不得讓對話失敗
+- AC-26.4 格式中文可讀：現在是 2026-11-29（星期日）14:30，時區 Asia/Taipei (UTC+8)
+- AC-26.5 星期用中文；UTC 偏移含正負號，半小時時區（如 Asia/Kolkata）要顯示 UTC+5:30
+- AC-26.6 時間行位置在人設之後、記憶之前
+- AC-26.7 .env.example 要有 BOT_TZ 並註明可選
+- AC-26.8 ChatAgent 新增參數必須有預設值，不得打破既有測試假替身
+
+### AC-27 $$dfu 無痕（整則忽略）
+- AC-27.1 前綴預設 $$dfu，可用 PRIVACY_PREFIX 環境變數改；env 設成空字串視為停用此功能
+- AC-27.2 只有訊息最前面帶前綴才生效；容忍前綴後的空白；群組裡 @機器人寫在前綴之前也算
+- AC-27.3 無痕訊息完全不送 LLM：不呼叫模型、不組 system prompt、不帶人設也不帶時間
+- AC-27.4 無痕訊息不寫 messages（對話歷史），下一輪模型看不到這則，也看不到任何回應
+- AC-27.5 無痕訊息不寫 observations（旁觀累積），不影響個人側寫與群氛圍
+- AC-27.6 群裡沒 @ 機器人的旁觀發言帶前綴 → 完全靜默：不記、不回
+- AC-27.7 直接對機器人說（私聊 / @ / 回覆它）帶前綴 → 一樣完全靜默：不送模型、不回任何文字（使用者定案原話：「全靜默,只打印在info的log中」）
+- AC-27.8 log 留一行無痕記錄（chat / user / 追蹤碼），但絕不印訊息內容，也不得走 heard() 那條會印前 30 字的路
+- AC-27.9 前綴比對區分大小寫（精確比對），只容忍前後空白
+- AC-27.10 沒帶前綴的訊息一切行為照舊；既有 1032 項測試全數不得破
+
+### AC-26 / AC-27 驗收結果
+
+- AC-26.1 ~ 26.8 全通過：tests/test_clock.py（20 項）、tests/test_agent_clock.py（7 項）、test_config.py 的 bot_tz 四項（含 BOT_TZ 留空仍為 UTC）
+- AC-27.1 ~ 27.10 全通過：tests/test_privacy.py（23 項）、tests/test_privacy_flow.py（11 項）、test_config.py 的 privacy_prefix 三項
+- 全套回歸 1100 passed（第十二階段基線 1032 + 新增 68），零警告
+- 與需求對應：時區由 BOT_TZ 控制（AC-26.2）；$$dfu 開頭的訊息不送模型、不回覆、不進 messages 與 observations，只在 INFO log 留一行不含內容的紀錄（使用者定案原話「全靜默,只打印在info的log中」）
+
+## 第十四階段：AC-28 群聊回覆歸屬（修「張冠李戴」）
+
+使用者回報：「還是經常有記憶錯亂的問題」，追問後定位為**張冠李戴**，場合是
+「在我簡單聊完後別人問一個你好有一點串到我那個了」。
+
+根因（讀碼確認，非猜測）：
+- `messages` 表按 `chat_id` 存，整個群共用一份對話歷史（這是群聊該有的行為，不改）
+- `agent.py` 寫入 assistant 回覆時 `payload` 為 `None`，沒有記下那句是回給誰的
+- `speaker.py` 的 `voiced()` 對非 user 直接原樣返回，所以歷史裡機器人的每句話都「無主」
+- 模型看到 `user: 魚片：…` / `assistant: …` / `user: 小明：你好`，第二行沒有任何歸屬線索，
+  於是別人一開口就順著上一個人的話題接下去
+
+### 驗收標準
+
+- AC-28.1 assistant 回覆寫入 `messages` 時，`payload` 記下回覆對象的名字與 `user_id`
+- AC-28.2 送進 LLM 的歷史中，有對象的 assistant 行冠上「（回X）」
+- AC-28.3 沒有對象時（私聊、`speaker` 為空、舊資料 `payload=None`）assistant 行保持原樣
+- AC-28.4 assistant 行永遠不會被冠成「X：」格式，不能讓模型以為那句是 X 說的
+- AC-28.5 使用者發言的「X：」前綴行為完全不變（AC-23 回歸保護）
+- AC-28.6 資料庫存的 `content` 仍是原話，標記只在送模型時冠上，重讀歷史不會疊成「（回X）（回X）…」
+- AC-28.7 `speaker` 有值時 system prompt 多一段本輪發話者宣告，說明「X：」與「（回X）」兩種標記，
+  並要求模型不要在自己的回覆裡寫這些標記
+- AC-28.8 `speaker` 為空或全空白時不注入宣告（私聊與既有精確比對測試相容）
+- AC-28.9 宣告位置在環境時間行之後、記憶之前
+- AC-28.10 端到端：A 問完換 B 問，送給模型的歷史中 A 的提問帶「A：」、機器人回覆帶「（回A）」、
+  B 的提問帶「B：」，且 B 的那輪宣告寫的是 B 不是 A
+- AC-28.11 `speakers()` 計數不受 assistant payload 影響，仍只數使用者
+- AC-28.12 `tool` 角色的訊息不加任何標記
+- AC-28.13 全套回歸零警告
+
+### 既有測試的取捨
+
+兩條既有斷言把這個缺陷固定下來了，本階段必須改：
+- `tests/test_speaker_identity.py::TestHistoryCarriesName::test_assistant_line_is_not_prefixed`
+  原本斷言 assistant 行完全不加前綴 → 改為斷言不被冠成「小明：」說話者格式，但會標出回覆對象
+- `tests/test_speaker_identity.py::TestPayloadStored::test_assistant_payload_stays_empty`
+  原本斷言 assistant 的 `payload is None` → 改為「沒有 speaker 時才是 None」
+
+
+## 第十五階段：記憶層歸屬（AC-29）
+
+使用者原話：「那記憶中是不是也可以套用這個更改」。
+追問後選定四項（未選「無名使用者統一代稱」）：個人側寫帶上下文、跨群側寫標來源群、
+機器人回覆進旁觀記錄、記憶四段加導讀。
+
+讀碼確認：記憶層**已經有名字**（observations 有 name 欄位、transcript(with_name=True)
+輸出 `- 魚片: 內容`、PERSON_SYSTEM 已要求開頭寫名字），所以 AC-29 不是補名字，
+而是補**上下文**與**來源**。
+
+### AC-29-A 個人側寫帶上下文
+
+真正的洞：`memory.py` 的 `_person()` 餵給 LLM 的素材只有這個人自己的話
+（`recent_observations(chat_id, user_id=user_id, limit=window)`），所以他說「對啊我也這麼覺得」時
+LLM 看不到他在回應什麼，很可能把別人的主張寫成他的偏好，而且會固化成側寫、長期影響每一輪。
+
+- AC-29A.1 `_person()` 取兩組素材：該人發言（user_id 過濾）與同一視窗的全群發言
+- AC-29A.2 `refresh_person()` 新增 keyword-only `around`（預設空），body 分三段：
+  要側寫的人、這個人的發言、當時的群內對話
+- AC-29A.3 背景段落必須明寫「只當背景，不要寫進側寫」
+- AC-29A.4 `PERSON_SYSTEM` 加一句：背景對話只用來理解這個人的話在回應什麼，
+  別把別人的觀點寫成這個人的
+- AC-29A.5 `around` 為空時 body 不出現背景段（私訊與單人群不浪費 token）
+- AC-29A.6 `around` 不影響 `cursor_id` 與 `observed` 的累計（游標仍只跟著該人的發言走）
+- AC-29A.7 只傳 `rows` 的舊呼叫方式仍然可用（向後相容）
+
+### AC-29-B 跨群側寫標來源群
+
+`profile.py` 的 `refresh_global` 把各群摘要用 `- ` 串起來就存，沒標哪個群來的，
+所以「其他群累積」那段看起來像一團混在一起的印象。
+
+- AC-29B.1 `refresh_global` 每條摘要前標出來源群
+- AC-29B.2 格式 `- 群 {chat_id}：{summary}`（`ImpressionRow` 沒有群名欄位，
+  用 chat_id 最穩定且不需要額外查詢）
+- AC-29B.3 標記後仍受 budget 截斷
+- AC-29B.4 只有一個群時也要標
+- AC-29B.5 `observed` 總和的計算不變
+
+### AC-29-C 機器人回覆進旁觀記錄
+
+observations 裡只有使用者的話，機器人說過什麼完全沒記，所以群氛圍與側寫
+都看不到對話的另一半。
+
+- AC-29C.1 `MemoryKeeper.observe()` 新增 keyword-only `profile: bool = True`（不新增函式）
+- AC-29C.2 `profile=False` 時不做個人側寫，但仍然推進群氛圍
+- AC-29C.3 `BotService.observe()` 同步新增 `profile`，原呼叫端不受影響
+- AC-29C.4 `service.chat()` 回完話後記一筆旁觀：`user_id=0`、`name=機器人（回X）`
+- AC-29C.5 記的是純回覆內容，不含 stats_line 那段用量統計
+- AC-29C.6 這筆記憶失敗不影響回覆（照既有 try/except 吞掉）
+- AC-29C.7 `speaker.py` 的 `_TO` 改為公開 `TO`，歷史標記與記憶標記只有一處定義
+- AC-29C.8 私訊也記（不特別排除，私訊的「回X」同樣有意義）
+- AC-29C.9 無痕訊息（$$dfu）不會留下機器人回覆，因為它根本不進 `chat()`
+- AC-29C.10 預期副作用：機器人發言會計入群氛圍的門檻，氛圍刷新變快，這是合理的
+
+### AC-29-D 記憶四段加導讀
+
+四段記憶只有標題，沒有任何一句話說明哪段是全群、哪段是這個人，
+模型可能把群氛圍當成這個人的性格。
+
+- AC-29D.1 有記憶時在最前面加一段導讀
+- AC-29D.2 導讀以 `#` 開頭（與四段格式一致，`text.startswith("#")` 仍成立）
+- AC-29D.3 導讀要說明三件事：氛圍是整個群不是這個人、關於某人兩段才是這個人
+  （一段本群一段跨群）、最近說過是他自己的原話
+- AC-29D.4 導讀帶上這個人的名字（沿用 `_ANON` 代稱規則）
+- AC-29D.5 完全沒記憶時回空字串，不能只回一段導讀
+- AC-29D.6 **記憶內容優先**：先算完四段的裁切，導讀放得下才前置，放不下就不放
+- AC-29D.7 導讀計入 `last_recall.chars`（維持 `chars == len(text)`）
+- AC-29D.8 導讀不列入 `last_recall.blocks`（blocks 只列真正的記憶來源）
+- AC-29D.9 導讀放不下不算 `clipped`（clipped 只表示記憶內容被裁掉）
+
+### 既有測試的取捨
+
+AC-28 那輪改了三條把舊行為釣死的斷言。這輪刻意避開：導讀設計成 `#` 開頭的區塊、
+且「記憶內容優先、放不下就不放」，所以 `tests/test_recall.py` 的 10 條裁切斷言與
+`tests/test_memory.py::TestContext` 的 9 條全部不用改——包括
+`test_titles_are_present`（`startswith("#")`）、`test_tiny_budget_truncates_first_block`
+（budget=20，導讀放不下）、`test_first_block_truncated`（budget=50、`chars == 50`）、
+`test_over_budget_is_clipped`（budget=120，第一塊先放、導讀被擠掉）。
+如果最後發現仍得改任何一條，必須在報告裡寫明原因。
+
+## 第十六階段：檔案不再亂跳安裝提示（AC-30）
+
+### 原始需求
+
+> 問題：這個檔案不能當作技能安裝
+> 原因：只接受技能檔，實際收到副檔名 '.mp4'
+> 怎麼修：允許的副檔名：.md、.markdown、.txt、.zip；內容需為 SKILL.md 格式。
+
+> 不應該遇到什麼文件都跳安裝提示,應當全靜默只有在@機器人並給出相對應正確的文件才能安裝並顯示為什麼不能安裝
+
+### 根因
+
+`bot/app.py` 的 `on_document` 掛在 `F.document` 且排在 `on_text` 前面，任何檔案不分群組/私聊、
+有沒有 @、是否回覆機器人，都直接跑 `file_reject()` 並回覆。連 caption 裡的 @ 都沒看。
+
+### Q&A 決策
+
+問：檔案訊息改成「沒 @ 就全靜默」後，私聊直接丟檔案給機器人（caption 沒打 @）要怎麼處理？
+答（使用者選）：**群組全靜默，私聊直接發＝要安裝**。
+「被點名」的定義沿用 `core/mention.py:classify_message()`：MENTION / REPLY / PRIVATE 算被點名，
+AMBIENT 不算。不新增第二套判定，不改 `mention.py`，不改 `file_reject()`。
+
+### AC-30 功能驗收
+
+- AC-30.1 群組檔案沒 @ 也不是回覆機器人 → 完全不出聲：不回覆、不下載、不呼 `skill_add_file` / `chat` / `observe`
+- AC-30.2 被忽略的檔案留一行 INFO log：`chat=<id> 收到沒點名的檔案（AMBIENT），沒有回覆。`（括號內是觸發判定結果），
+  不是靜默丟棄；不借用「還讀不了」的文案，免得排查時誤以為機器人不支援檔案
+- AC-30.3 群組 @ + 副檔名不對 → 回三段式原因（含「只接受」），不下載、不呼 `skill_add_file`
+- AC-30.4 群組 @ + 過大 → 回「過大」，不下載
+- AC-30.5 群組 @ + 合法 .md → 下載並交 `skill_add_file`，bytes 原樣透傳
+- AC-30.6 群組「回覆機器人訊息」+ 合法檔案（沒 @）→ 視同被點名，照樣安裝
+- AC-30.7 群組檔案帶 caption 但沒 @（「大家看這個」）→ 仍全靜默，caption 不送模型
+- AC-30.8 私聊直接發合法檔案（沒 @）→ 照舊安裝（`TestDocumentRouting` 五條全保留）
+- AC-30.9 私聊直接發錯副檔名 → 照舊回原因
+- AC-30.10 dispatch 層：真實 aiogram `Message` / `Document` 餵 `Dispatcher`，群組無 @ 檔案不得產生任何 `SendMessage`，且 update 被 handled（非 `UNHANDLED`）
+
+### 非功能
+
+- NF-30.1 不改 `core/mention.py`、不改 `file_reject()` 簽名與文案
+- NF-30.2 `service.START` 最後一句補「群組裡要 @我 才會安裝」
+- NF-30.3 `app.py` 檔頭 `build_router()` 行補 AC-30
+
+### 既有測試的取捨
+
+`tests/test_bot_app.py::TestDocumentRouting` 五條全是私聊，行為不變、斷言不動；只替該類別內的假 bot
+補 `me()`（`on_document` 改用 `classify_message()` 後需要，屬測試基建）。新測試獨立放
+`tests/test_document_gate.py`，走真實 aiogram dispatch。
+
+## 第十七階段：對話 session 隔離（AC-31）
+
+### 原始需求
+
+> 現在的上下文管理系統是包含之前所有人的對話,那這樣記憶又有什麼用
+> 改成每個對話單獨session除非是同用戶使用tg的"回覆"回覆bot才採用相同session
+
+### 根因
+
+`messages` 只按 `chat_id` 存取，群組裡所有人的對話共用一份歷史，每輪都整包餵給模型；
+跨人的長期知識已經由記憶層（observations / impressions）負責，歷史再全包就等於繞過記憶。
+
+### Q&A 決策
+
+- 私聊：**維持連續**，一個私聊 = 一個 session（「包含所有人的對話」只在群組發生）
+- 群組同一用戶沒用回覆、直接再 @：**每則都開新 session**（想追問必須用回覆）
+- 用戶 B 回覆 bot 給 A 的那則：「b可以接續他回覆的那個訊息,但也就只有那個訊息」
+  → B 開自己的新 session，只種入那一則機器人回覆，不看得到 A 的問句與後續
+
+### AC-31-A session 判定（`core/session.py`，純函式）
+
+- AC-31A.1 `resolve(*, private, uid, target, key)` 回 `(session_id, seed)`
+- AC-31A.2 私聊永遠 `("", False)`：不查綁定、不種子
+- AC-31A.3 同用戶回覆 bot（`target.user_id == uid`）→ `(target.session_id, False)` 接續
+- AC-31A.4 其餘（直接 @／回覆但不同人／沒綁定）→ `(key, target is not None)` 開新線
+- AC-31A.5 `uid is None`（匿名／頻道）一律不接續
+- AC-31A.6 新線 key = `f"{chat_id}:{message_id}"`（起始訊息可追溯，免 uuid）
+
+### AC-31-B 資料層
+
+- AC-31B.1 `messages` 新增 `session_id TEXT NOT NULL DEFAULT ''`；舊 DB 啟動時幂等補欄
+  （`PRAGMA table_info` 查無才 `ALTER TABLE`），重跑不報錯
+- AC-31B.2 `""` = 連續 session（私聊與舊資料），舊私聊歷史無痛接續
+- AC-31B.3 `add_message(..., session_id="")` 寫入 session_id；`max_history` 只裁同 chat 同 session
+- AC-31B.4 `get_history(conn, chat_id, limit=None, session_id="")` 只回該 session
+- AC-31B.5 新表 `bot_messages(chat_id, message_id, session_id, user_id, row_id)`，
+  PK=(chat_id, message_id)：記機器人送出的訊息屬於哪條線
+- AC-31B.6 `bind(conn, chat_id, message_ids, session_id, user_id)`：多筆 INSERT OR REPLACE；
+  `row_id` = 該 session 最後一則 assistant 列（查無為 0），不依賴 agent 實例狀態（並發不錯線）
+- AC-31B.7 `target_of(conn, chat_id, message_id)` 回 `BotMessageRow | None`
+- AC-31B.8 `seed(conn, row_id, session_id)`：以 **user 角色**引述該則 assistant 回覆進新 session：
+  content=`我回覆的是機器人這則訊息：「<原文>」`、payload 為 NULL（`voiced` 不加名字前綴）；
+  回 1；查無回 0。必須是 user 角色：Anthropic 要求對話開頭為 user，兩個 client 都沒有防護
+- AC-31B.9 `clear_history` 同時清該 chat 的 `bot_messages`
+- AC-31B.10 `MessageRow` 最後加 `session_id: str = ""`（舊建構方式相容）
+
+### AC-31-C 代理與服務層
+
+- AC-31C.1 `ChatAgent.handle(..., session_id="")` 讀寫歷史都帶 session_id；預設 "" 行為同舊
+- AC-31C.2 同 chat 兩個 session 互不滲漏
+- AC-31C.3 `BotService.chat(..., session_id="")` 透傳給 agent
+- AC-31C.4 `BotService.open_session(chat_id, user_id, *, private, reply_to, key)`：私聊不查綁定；
+  同用戶接續；需種子且 `target.row_id` 非 0 才 `seed`；回 session_id
+- AC-31C.5 `BotService.anchor(chat_id, message_ids, session_id, user_id)`：session 空／
+  user_id None／沒送出 → 不綁；綁定失敗只記 log，不影響已送出的回覆
+- AC-31C.6 `Decision` 新增 `reply_to_bot: bool = False`；「@ 且同時回覆」trigger 是 MENTION
+  但 `reply_to_bot` 為 True（不可用 `trigger is REPLY` 代替）
+
+### AC-31-D app 流程
+
+- AC-31D.1 `_send` 新增 `out` 清單蒐集送出的訊息物件，回傳仍是 bool（既有「分=N段」log 不變）
+- AC-31D.2 `_reply` 回 `(parts, sent)`；`guarded` 回 `sent`
+- AC-31D.3 `on_text`：先 `open_session` → `chat(session_id=)` → 送完 `anchor`
+- AC-31D.4 整合：A @ 開新線；A 再 @（沒回覆）看不到前一輪；A 回覆 bot 同線接續；
+  B 回覆 bot 給 A 的那則 → B 新線且歷史只有「那一則 + B 的話」；私聊連續
+
+### 非功能
+
+- NF-31.1 不改 journal 簽名、不改 `context_for`、不動 observations / impressions
+- NF-31.2 群組旁觀仍只寫 observations（NF-16）
+- NF-31.3 `classify()` 維持純函式
+- NF-31.4 `core/session.py` 不 import `bot.*`
+
+### 既有測試的取捨
+
+- `handle` / `chat` / `add_message` / `get_history` 的 `session_id` 都給預設 `""`，舊呼叫全部不動
+- 走 `on_text` 文字分支的 7 個假 service（test_app_log `LogSvc`、test_bot_app、test_dispatch_real、
+  test_group_flow、test_media_caption `CapSvc`、test_privacy_flow `PrivSvc`、test_typing_hint `SlowSvc`）
+  `chat` 加 `**kw`、補 no-op `open_session` / `anchor`；test_bot_app 一個 lambda 補 `**kw`（測試基建，不改斷言）
+- 新測試獨立放 `tests/test_session.py`
+
+

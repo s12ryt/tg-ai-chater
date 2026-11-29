@@ -378,3 +378,147 @@
 ### 剩餘風險
 - 未對真實 Telegram 驗証，僅以真實 Dispatcher + 假 session 驗証
 - 啟動摘要的 context 上限只反映啟動當下的 DB 設定，之後用 /ctx 改了不會更新該行
+
+## 第十三階段：環境時間與無痕訊息（第 42 輪）
+
+需求（使用者原話）：「添加一個讓llm可以收到部署環境時間的功能(要讓時間可在env控制是使用哪個時區),還有加個隱私功能,訊息最前面戴上"$$dfu"不添加到記憶」
+四次澄清後定案：無痕訊息「全靜默,只打印在info的log中」——不送模型、不回覆、messages 與 observations 都不寫。
+
+- AC-26 環境時間：core/clock.py 的 zone() / now_line()；BOT_TZ 收 IANA 名稱，無效退回 UTC + WARNING；格式「現在是 2026-11-29（星期日）14:30，時區 Asia/Taipei (UTC+8)」，半小時時區顯示 UTC+5:30；時間行注入在人設之後、記憶之前
+- AC-27 無痕訊息：core/privacy.py 的 hidden()；app.py 的 _vanished() 攔在 on_text 入口，旁觀與被 @ 兩條路徑都靜默；journal.ignored() 只印 chat / user / 追蹤碼
+- 新依賴 tzdata：Windows 沒有系統 IANA 時區庫，ZoneInfo("UTC") 會直接炸
+- 測試新增 68 項（clock 20、privacy 23、agent_clock 7、privacy_flow 11、config +7），全套 1100 passed
+- 自查補洞：BOT_TZ 在 .env 留空會讓 bot_tz 變空字串、時間行整個靜默消失；已改成空白也回 UTC（_optional 只留給需要「設成空=停用」的 PRIVACY_PREFIX）
+
+## 第十四階段：AC-28 群聊回覆歸屬（修「張冠李戴」）
+
+使用者回報：「還是經常有記憶錯亂的問題」。用 question 工具追問，答覆為**張冠李戴**，
+場合是「在我簡單聊完後別人問一個你好有一點串到我那個了」。
+
+讀碼定位根因（非猜測）：
+- `messages` 按 `chat_id` 存，群裡共用一份歷史（群聊該有的行為，不改）
+- `agent.py` 寫 assistant 回覆時 `payload=None`，沒記下回給誰
+- `speaker.py` 的 `voiced()` 對非 user 原樣返回，歷史裡機器人每句話都「無主」
+- 模型看到 `user: 魚片：…` / `assistant: …` / `user: 小明：你好`，第二行沒有歸屬線索，
+  於是別人一開口就順著上一個人的話題接下去
+
+### 做了什麼
+- `speaker.py` 新增第 5 個功能 `facing()`（L75）：本輪發話者宣告 + 兩種標記的讀法 + 不要模仿標記
+- `speaker.py` 的 `voiced()`（L50）改成三分支：user 冠「名字：」、assistant 冠「（回名字）」、tool 不動
+- `agent.py` assistant 寫入帶 `payload=stamp(speaker, speaker_id)`；system 注入順序為
+  人設 → 時間行 → 發話者宣告 → 記憶
+- 新測試 `tests/test_reply_target.py` 28 項（5 個 class）
+- 改掉三條把舊行為釘死的既有斷言：
+  `test_speaker.py::TestVoiced::test_assistant_never_gets_prefix`、
+  `test_speaker_identity.py::test_assistant_line_is_not_prefixed`、
+  `test_speaker_identity.py::test_assistant_payload_stays_empty`
+- README 修掉「機器人自己的回覆不冠」這句已過時的描述
+
+### 驗證
+- RED：`ImportError: cannot import name 'facing' from 'tgbot.core.speaker'`
+- 第一次全套：1 failed（漏掉 `test_speaker.py` 的第三條舊斷言，只跑新測試檔抓不到）
+- 最終全套：**1129 passed in 38.59s**，零警告（第十三階段基線 1100，新增 29 項）
+
+
+## 第十五階段：AC-29 記憶層歸屬（側寫上下文 / 來源群 / 機器人入記錄 / 四段導讀）
+
+起因：使用者說「還是經常有記憶錯亂的問題」，第十四階段修完歷史層的張冠李戴後再問
+「那記憶中是不是也可以套用這個更改」。列出五個讀碼確認的缺口讓他選，他選了四項
+（未選「無名使用者統一代稱」）。
+
+先確認一件事：記憶層本來就有名字（`observations.name`、`transcript(with_name=True)`、
+`PERSON_SYSTEM` 要求開頭寫名字），所以這輪不是補名字，而是補「上下文」與「來源」。
+
+### 29-A 個人側寫帶上下文
+- `profile.refresh_person` 新增 keyword-only `around`，body 分成「要側寫的人 / 現有印象 /
+  這個人的發言 / 當時的群內對話（只是背景，不要寫進側寫）」
+- `PERSON_SYSTEM` 加一句「背景對話只用來理解這個人的話在回應什麼，別人的觀點不可以寫成這個人的」
+- `MemoryKeeper._person` 多查一次全群 `recent_observations` 當 around
+- 病根：側寫素材原本只有該人自己的話，「對啊我也這麼覺得」會被寫成他自己的主張並固化成側寫
+
+### 29-B 跨群側寫標來源群
+- `refresh_global` 的 summary 每條改成 `- 群 {chat_id}：{summary}`
+- 沒有群名來源（`ImpressionRow.name` 存的是人名），用 chat_id 最穩定且不需要新查詢
+
+### 29-C 機器人回覆進旁觀記錄
+- `MemoryKeeper.observe` 與 `BotService.observe` 各加 keyword-only `profile: bool = True`（不新增函式）
+- `service.chat()` 在組 stats_line 之前記一筆：`user_id=0`、name 是「機器人（回某人）」、text 是純回覆
+- `speaker.py` 的 `_TO` 改成公開 `TO`，歷史標記與記憶標記只有一處定義
+- `service.observe` 預設路徑不傳 profile 鍵（`off = {} if profile else {"profile": False}`），
+  既有的四鍵精確比對測試不用改，舊的記憶元件也照樣接得住
+- 預期副作用：機器人發言會計入氛圍門檻的 30 則，氛圍刷新變快，這是合理的
+
+### 29-D 記憶四段加導讀
+- `memory._GUIDE` 四行，`context_for` 在裁切迴圈跑完後才決定要不要前置
+- 放不下就整段不放：不設 clipped、不計入 blocks、放進去才計入 chars
+
+### 驗證
+- RED：`ImportError: cannot import name 'TO' from 'tgbot.core.speaker'`、
+  `observe() got an unexpected keyword argument 'profile'`（11 failed / 4 passed）
+- 新測試：`tests/test_memory_attribution.py` 29 項 + `tests/test_bot_memory.py` 15 項 = 44 項
+- 全套 1129 → **1173 passed**，零警告，**既有測試一條都沒改**
+
+
+## 第十六階段（輪 43）：檔案點名守門（AC-30）
+
+需求（原文）：「不應該遇到什麼文件都跳安裝提示,應當全靜默只有在@機器人並給出相對應正確的文件才能安裝並顯示為什麼不能安裝」
+
+根因：`on_document` 掛在 `F.document` 且排在 `on_text` 前面，任何檔案不分群 / 私聊、有沒有 @ 都直接跑 `file_reject()` 並回覆，
+連 caption 裡的 @ 都沒看。Q&A 決策：群組全靜默、私聊直接發＝要安裝；「被點名」沿用 `classify_message()`，不新增第二套判定。
+
+### 實作
+- `bot/app.py:on_document` 先跑 `classify_message()`，`is_ambient` → `log.info(_UNASKED, chat_id, trigger.name)` 後 return（不下載、不呼 service、不 observe）
+- 新常數 `_UNASKED = "chat=%s 收到沒點名的檔案（%s），沒有回覆。"`（不借「還讀不了」文案，免得排查時誤以為不支援檔案）
+- `bot/service.py:START` 最後一句補「群組裡要在訊息中 @我 才會安裝」
+- `core/mention.py`、`bot/usage.py:file_reject()` 皆未動（NF-30.1）
+- `tests/test_bot_app.py` 的 `TestDocumentRouting.FakeBot` 補 `me()`（測試基建），五條斷言未動
+- README：功能表 Skill 列 + 群組行為一條
+
+### 驗證
+- RED：`tests/test_document_gate.py` 6 failed / 6 passed（群組無 @ 仍回「不能當作技能安裝」、合法 .md 沒 @ 也被安裝、START 沒有「群組」「@我」）；
+  通過的 6 條是被點名 / 私聊的既有行為，用來防止守門擋過頭
+- 新測試：`tests/test_document_gate.py` 12 項 4 class（真實 aiogram dispatch，假 session 只需處理 GetMe / GetFile / SendMessage / stream_content）
+- 全套 1173 → **1185 passed**，**既有測試一條都沒改**
+
+## 第十七階段（輪 44）：對話 session 隔離（AC-31）
+
+需求（原文）：「現在的上下文管理系統是包含之前所有人的對話,那這樣記憶又有什麼用 改成每個對話單獨session除非是同用戶使用tg的"回覆"回覆bot才採用相同session」
+
+根因：`messages` 只按 `chat_id` 存取，群組裡所有人的對話共用一份歷史，模型看得到全部人的上下文，記憶（impressions）就失去意義。
+
+Q&A 決策：私聊維持連續；群組每則 @ 都是新線；同用戶用「回覆」回 bot 才接續；
+他人回覆 bot 給別人的那則 → 「可以接續他回覆的那個訊息，但也就只有那個訊息」。
+
+### 實作
+- `core/session.py:resolve()` 純函式：私聊 `("", False)`；同用戶 `(target.session_id, False)`；否則 `(key, target is not None)`
+- `db/schema.py`：`messages.session_id TEXT NOT NULL DEFAULT ''`、新表 `bot_messages`（PK chat_id + message_id）、`_add_session()` 幂等遷移 + 索引
+- `db/bot_messages.py`：`bind()` 把機器人送出的訊息綁到 session（row_id 當下查詢，不靠 agent 狀態）；`target_of()` 反查
+- `db/history.py`：`add_message` / `get_history` 加 `session_id`，裁切只裁同線；`seed()` 以 user 角色引述那一則；`clear_history` 同清綁定
+- `core/mention.py`：`Decision.reply_to_bot`（@ 優先於回覆，trigger 不可靠）
+- `core/agent.py`：`handle(..., session_id="")`
+- `bot/service.py`：`chat(..., session_id="")`、`open_session()`、`anchor()`（失敗只記 log）
+- `bot/app.py`：`_send` 加 `out`；`_reply` 回 `(parts, sent)`；`on_text` 先 open_session → chat → 送完 anchor
+- 不動 journal 簽名、`context_for`、observations / impressions；群組旁觀仍只寫 observations（NF-16）
+
+### 驗證
+- RED：`tests/test_session.py` 收集即 `ModuleNotFoundError: No module named 'tgbot.core.session'`
+- 新測試 43 項 10 class；過程中修了兩個自己挖的坑：`seed()` SQL 把 `'?'` 寫成字串字面量（bindings 數量不符）、
+  一條測試用 async generator 推導式解包（改成 list 推導式）
+- 全套 1185 → **1228 passed**（42s）；既有測試只動假物件（7 個假 service + 1 個 lambda 補 `**kw` / no-op 方法），斷言一條都沒改
+
+### 剩餘風險
+- 機器人重啟前送出的舊訊息沒有綁定，回覆那些訊息會當成新線（優雅失效，不報錯）
+- 回覆「分段回覆」的第 2 段以後：所有段都有綁定，可接續
+
+## 第十八階段（輪 45）：AC-26 ～ AC-31 提交並推送 GitHub
+
+需求（原文）：「把更新都丟上github」
+
+### 實作
+- 盤點 42 檔（29 修改 + 13 新增）；機密掃描零命中；`pytest tests/ -q` 全綠
+- 依相依順序建立 9 個原子提交（clock → privacy → db session → 回覆對象 → 記憶歸屬 → agent 接線 → bot 路由 → 整合測試 → 文件），雜湊見 `memory.md`「git 設定」
+- `git push origin main`（純新提交，無 force）
+
+### 驗證
+- 每個提交後 `git log -1 --oneline` 對齊計畫；提交後 `git status` 乾淨
+- 提交訊息單行、SEMANTIC + 英文，無 Sisyphus footer / Co-authored-by；作者為全域身分 `s12ryt`

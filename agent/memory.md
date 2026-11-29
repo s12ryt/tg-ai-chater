@@ -102,6 +102,9 @@
 - 文件提交觸發的第二次 run **46176501654** 同樣全綠（test 32s；快取命中後 docker job 僅 23s，首次為 1m35s）
 - 映像：`ghcr.io/s12ryt/tg-ai-chater`；每次 push main 新增 `sha-<短雜湊>` 標籤並把 `main` 指向最新映像（首批為 `sha-73895a8`、`sha-99f0b72`）；匿名 token 查 `/v2/s12ryt/tg-ai-chater/tags/list` 回 200 → 套件繼承 repo 的 Public，可匿名 `docker pull`
 - 工作流無 `paths-ignore`，`agent/` 的文件提交也會觸發重建並覆蓋 `main` 標籤（文件提交本身不改程式碼，重建結果相同）
+- AC-26 ～ AC-31（環境時間、無痕訊息、回覆歸屬、記憶歸屬、檔案守門、session 隔離）一次推送 **9 個原子提交**（純新提交、不改寫歷史）：
+  `fdc78a7` clock、`9519de2` privacy prefix、`c684528` db session、`760589c` 回覆對象、`6d76f08` 記憶歸屬、
+  `dd215e9` agent 接線、`e470f22` bot 路由、`abdc312` 三個整合測試，文件提交（本筆所在的 commit）收尾
 
 ## 注意事項
 
@@ -160,3 +163,118 @@
 - logging.getLevelName 對未知名稱回字串（"Level XXX"）、對 NOTSET 回 0，兩種都要退回 INFO
 - bot/service.py 的 _context_limit 已改名公開為 context_limit()（無測試直接呼叫舊名，安全改名）
 - 「還差幾則才刷新側寫」走 DEBUG：預設 INFO 下群裡每則旁觀訊息只印一行，不洗版
+
+- 【第十三階段】Windows 與精簡 Linux 映像沒有系統 IANA 時區庫，ZoneInfo("UTC") 會拋 ZoneInfoNotFoundError（根因是 No module named tzdata）。要把 tzdata 列進 dependencies，模組層再 try/except 退回 datetime.timezone.utc，否則 bot 整個起不來
+- ZoneInfo 的 .key 才是時區名稱；退回 timezone.utc 時沒有 .key，印名稱要用 getattr(tz, "key", "UTC")
+- 改 system prompt 組裝前先 grep 有沒有測試做「精確相等」比對：tests/test_agent_context.py 與 test_persona.py 都用 llm.seen[0][0] == build_system_prompt(...)，所以 ChatAgent 的 tz 參數必須預設不注入，由 run.py 傳 settings.bot_tz 才生效
+- frozen dataclass 加新欄位一定要給預設值，否則所有直接 Settings(...) 的測試全炸（本輪一次打掉 test_auth.py 起的一整串）
+- env 的「未設」與「設成空字串」是兩種語義：PRIVACY_PREFIX 設成空要能停用功能，所以不能用 (env.get(k) or default)，要先判斷 is None
+- app.py 讀 service 的新屬性用 getattr(service, "privacy_prefix", PREFIX)，既有測試的假服務沒有這個屬性也不會炸
+- pyproject 的 asyncio_mode = auto 已處理 async 測試，再寫 pytestmark = pytest.mark.asyncio 會讓同檔的同步測試噴 PytestWarning
+- 隱私功能的 log 行必須自己組（journal.ignored），不能借用 heard()：heard() 會印訊息前 30 字，等於把要藏的內容寫進 log
+
+## 第十四階段教訓（AC-28 回覆歸屬）
+
+- 使用者說「記憶錯亂」時先問清是哪一種：張冠李戴 / 無中生有 / 舊資訊卡住 / 跨群串味 /
+  自言自語 / 前後矛盾 / 忘東忘西。六種的根因與修法完全不同，問對了才不會改錯地方
+- 群聊共用一份歷史時，光給使用者的發言標名字還不夠：**機器人自己的回覆也要標回給誰**，
+  否則模型分不出上一句是對誰說的，別人一開口就串話
+- 機器人回覆的標記不能也用「名字：」格式，否則模型會把那句當成對方說的話，比不標更糟
+- 改行為前先 grep 有沒有既有測試把舊行為釘死了。這次有三條
+  （`test_assistant_never_gets_prefix`、`test_assistant_line_is_not_prefixed`、
+  `test_assistant_payload_stays_empty`），其中一條在 `test_speaker.py` 而不是
+  `test_speaker_identity.py`，只跑新測試檔不會發現，必須跑全套才抓到
+- 這類測試不是壞測試，它們精確記錄了當初的設計決策；改的時候要保留原意
+  （assistant 不能被當成說話者）而不是直接刪掉
+- `payload` 欄位的語義要在 docstring 寫清楚：它記的是「這則訊息關聯的人」，
+  user 是說話者、assistant 是回覆對象，同一組鍵名兩種角色才不會讓後人困惑
+- system prompt 注入順序固定為 人設 → 時間行 → 發話者宣告 → 記憶；
+  宣告放在記憶之前，模型才知道接下來那段側寫是誰的
+- README 裡描述舊行為的句子要跟著改。這次「機器人自己的回覆不冠」直接變成錯的
+
+
+## 第十五階段教訓
+
+- 新增參數前先 grep 有沒有測試在做「kw dict 精確相等」比對：`tests/test_group_flow.py:112` 斷言
+  `mem.observed == [{四個鍵}]`，無條件轉傳 `profile=` 就會炸。改成「只在要關閉時才傳」既不動既有測試，
+  也讓舊的記憶元件接得住
+- 動 `context_for` 的注入內容前必讀 `tests/test_recall.py`：它同時釘死 `blocks` 精確相等、
+  `chars == len(text)`、`budget=50` 時 `chars == 50`。所以導讀只能「最後才決定要不要前置」，
+  不能從 budget 前扣；而且不可計入 blocks、必須計入 chars
+- `tests/test_memory.py::test_titles_are_present` 斷言 `text.startswith("#")`，導讀第一行因此必須用 `#` 開頭
+- 假元件缺方法反而安全：其他測試的假 memory 沒有 `observe` 時，`service.observe` 的 try/except
+  會把 AttributeError 吞掉回 False，所以 `chat()` 新增的記錄呼叫不會波及它們
+- 同一個字串常數被兩層用到就該公開（`speaker.TO`），不要在記憶層再寫一份「（回{name}）」
+- 側寫這種會固化的資料，素材缺上下文比缺資料更危險：少一句話只是漏掉，
+  誤把別人的主張寫成他的會長期污染之後每一輪對話
+- 先讀碼再下結論：使用者說「記憶錯亂」時我原本以為要補名字，讀完發現名字早就有了
+  （`observations.name` / `transcript(with_name=True)` / `PERSON_SYSTEM` 要求寫名字），
+  真正的洞是素材沒有上下文與來源
+- directory-context 附的檔案內容可能是舊快照（這輪看到的 README 少了前兩階段加的章節），
+  要確認檔案現狀一律自己 grep 或 read，不要相信注入的快照
+
+
+## 第十六階段教訓（AC-30 檔案點名守門）
+
+- 掛在附件 filter（`F.document`）的 handler 排在 `on_text` 前面，不會經過那裡的 `classify_message()`；
+  任何新增的附件 handler 都必須自己跑一次觸發判定，否則群組裡每個檔案都會被當成對機器人說話
+- 被忽略的檔案用 `_UNASKED` 文案，不要借 `_UNREAD`（「還讀不了」）：排查「群裡沒反應」時，
+  看到讀不了會誤以為機器人不支援檔案，其實只是沒被點名
+- aiogram `Bot.download(doc)` 的假 session 最小需求：`GetFile` 回 `File(file_id, file_unique_id, file_path)`，
+  `stream_content(url=...)` yield bytes；不需要實作 `GetUpdates` 或 `DownloadFile` 類請求
+- `feed_update` 回傳 handler 的回傳值，正常 return None 時 `None is not UNHANDLED` 成立
+- 守門類改動要同時保留「被點名時照常運作」的測試（@ / 回覆機器人 / 私聊），RED 階段這些本來就會通過，
+  作用是證明守門沒有擋過頭，不是每條新測試都該在 RED 失敗
+- 既有假 bot 缺 `me()` 時，改成先呼叫 `bot.me()` 的 handler 會直接 AttributeError；
+  補方法屬於測試基建，不算放寬斷言
+
+## 第十七階段寫入 / 修改紀錄（AC-31 對話 session 隔離）
+
+寫入（新建）：
+- `src/tgbot/core/session.py`（resolve）
+- `src/tgbot/db/bot_messages.py`（bind / target_of）
+- `tests/test_session.py`（43 項 10 class）
+
+修改：
+- `src/tgbot/db/models.py`、`db/schema.py`、`db/history.py`、`core/mention.py`、`core/agent.py`、`bot/service.py`、`bot/app.py`
+- `agent/question.md`（追加第十七階段 AC-31）
+- 測試假物件（斷言未動）：`tests/test_app_log.py`、`test_bot_app.py`、`test_dispatch_real.py`、`test_group_flow.py`、`test_media_caption.py`、`test_privacy_flow.py`、`test_typing_hint.py`
+
+## 第十七階段教訓（AC-31）
+
+- SQLite SQL 裡 `'?'`（加引號）是字串字面量不是佔位符；`seed()` 第一次就踩到 `Incorrect number of bindings supplied`，要寫裸 `?`
+- 舊庫遷移的索引不能放 DDL：`CREATE INDEX ... ON messages(session_id, ...)` 在還沒 ALTER 的舊庫上會直接炸；
+  改由 `_add_session()` 先 `PRAGMA table_info` 查欄位、沒有才 ALTER，再建索引（幂等）
+- 種子必須是 **user 角色**：Anthropic API 要求對話第一則是 user，兩個 client 都沒有防護；引述 bot 的話時寫成
+  「我回覆的是機器人這則訊息：「…」」的 user 訊息，payload 給 NULL 讓 `voiced()` 不加名字前綴
+- `trigger is REPLY` ≠ `reply_to_bot`：`classify()` 有 @ 時優先回 MENTION，但此時使用者可能同時在回覆 bot；
+  session 判定要看 `Decision.reply_to_bot`，不能看 trigger
+- `_send()` 回傳型別不能動（`on_patch` 與多個測試靠 bool 判成敗、「分=N段」log 靠 `_reply` 的段數）；
+  要拿到送出的訊息物件就加 `out: list` 參數蒐集，回傳仍是 bool
+- 走 `on_text` 文字分支的假 service 現在必須有 `open_session()` / `anchor()`，且 `chat()` 要能收 `session_id=` kwarg；
+  假 `reply()` / `answer()` 回 None 沒關係（`_send` 跳過 None 不 append），此時 `anchor` 收到空清單就不綁
+- `bot_messages.row_id` 由 `bind()` 當下查詢該 session 最後一則 assistant 列，**不要**在 agent 實例上記 `last_row`：
+  同一個 `ChatAgent` 被多個 chat 並發共用，實例狀態會把 A 的回覆種進 B 的線
+- LLM 失敗那輪不寫 assistant 列，`bind()` 會指到同線較舊的回覆（他人回覆該則時引到舊答案而非錯誤訊息），無害、不處理
+- pytest 不要接 `2>&1 | Select-Object -Last N`：總數行會被緩衝吃掉，看起來像卡死
+- 非同步函式不能放在 generator expression 裡直接解包（`TypeError: cannot unpack non-iterable async_generator object`），改用 list 推導式
+
+## 第十八階段寫入 / 修改紀錄（AC-26 ～ AC-31 提交並推送 GitHub）
+
+需求（原文）：「把更新都丟上github」
+
+操作（git，不含程式碼改動）：
+- 提交前：`pytest tests/ -q` 全綠（約 1231 項）；機密掃描（Telegram token / `sk-` / API_KEY 格式）對 diff 與 src、tests、agent 零命中；
+  工作區無 `.env`，`.env.example` 只有 `BOT_TZ` / `PRIVACY_PREFIX` 佔位值
+- 盤點 42 檔（29 修改 + 13 新增），依相依順序拆成 9 個原子提交（雜湊見「git 設定」），提交後 `git push origin main`
+- 本階段只寫入 `agent/memory.md`、`agent/deep_todos.md`（本節），隨文件提交一併推送
+
+## 第十八階段教訓（提交切分）
+
+- 共用檔（`core/agent.py`、`bot/app.py`、`bot/service.py`、`config.py`、`.env.example`）各自同時含多個功能的 hunk；
+  非互動式環境不手刻 patch 做 hunk 拆分（`git apply --cached` 出錯代價高），整檔歸入「所有相依都已提交」的那個 commit，
+  共用檔因此決定提交順序：clock / privacy / speaker / db → agent 接線 → app / service → 全棧整合測試
+- `app.py` 同時 import `journal.ignored`、`core.privacy`、`mention.Decision.reply_to_bot`、`service.open_session`，
+  這些被依賴方必須排在 `app.py` 之前，否則該 commit 的樹會 import 失敗
+- `git status` 不要接 `Select-Object -First N`：untracked 清單會被截斷，以為只剩文件；要用 `git -c core.quotepath=false status --porcelain -uall`
+- 動手前先確認提交身分（`git config user.name` / `user.email`）：落回全域身分 `s12ryt` 才符合「禁止 Sisyphus 身分」的要求
