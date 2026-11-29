@@ -1,15 +1,18 @@
 """印象記憶：旁觀累積、達門檻摘要、回覆時組出注入文字（AC-16）。
 
 功能實作位置：
-1. 預設參數與區塊標題   L20  WINDOW / RECENT / 門檻 / TITLES
-2. MemoryKeeper.observe L52  寫入旁觀原文並按門檻觸發摘要（失敗不拋、不推進游標）
-3. MemoryKeeper._person L72  個人側寫門檻判定與更新（含全局合併）
-4. MemoryKeeper._vibe   L96  群氛圍門檻判定與更新（獨立游標）
-5. MemoryKeeper.context_for L112  依固定順序組出注入文字並受預算裁切
+1. 預設參數與 log 常數   L29  WINDOW / RECENT / 門檻 / TITLES / _BLOCKS；Recall L56
+2. MemoryKeeper.observe L87  寫入旁觀原文並按門檻觸發摘要（失敗不拋、不推進游標）；寫入留 log（AC-25.7）
+3. MemoryKeeper._person L102  個人側寫門檻判定與更新（含全局合併）；還差幾則走 DEBUG、刷新留 log（AC-25.8 / 25.9）
+4. MemoryKeeper._vibe   L157  群氛圍門檻判定與更新（獨立游標）；log 同上
+5. MemoryKeeper.context_for L195  依固定順序組出注入文字並受預算裁切，並記下 last_recall
 """
 
 from __future__ import annotations
 
+import logging
+import time
+from dataclasses import dataclass
 from typing import Any
 
 from ..db.impressions import get_impression
@@ -21,6 +24,7 @@ from ..db.observations import (
     recent_observations,
 )
 from .profile import refresh_global, refresh_person, refresh_vibe, transcript
+from .trace import prefix
 
 WINDOW = 30
 RECENT = 6
@@ -36,6 +40,25 @@ TITLES = (
 )
 _GAP = "\n\n"
 _ANON = "這位使用者"
+_BLOCKS = ("氛圍", "本群側寫", "跨群側寫", "最近發言")
+_NOTED = "旁觀 chat=%s user=%s %s 記下一則"
+_WAIT_PERSON = "旁觀 chat=%s user=%s 本群側寫 %s/%s 則，還差 %s 則"
+_WAIT_VIBE = "旁觀 chat=%s 群氛圍 %s/%s 則，還差 %s 則"
+_PERSON_DONE = "側寫 chat=%s user=%s 本群側寫已刷新（累積 %s 則，游標 %s → %s，耗時 %sms）"
+_PERSON_SAME = "側寫 chat=%s user=%s 本群側寫這次沒更新（累積 %s 則）"
+_VIBE_DONE = "側寫 chat=%s 群氛圍已刷新（累積 %s 則，游標 %s → %s，耗時 %sms）"
+_PROFILE_FAIL = "側寫 chat=%s user=%s 更新失敗（%s）；這輪跳過。"
+
+log = logging.getLogger("tgbot")
+
+
+@dataclass(frozen=True)
+class Recall:
+    """一次 context_for 載入了什麼；給 log 用，不影響回傳文字。"""
+
+    blocks: tuple[str, ...] = ()
+    chars: int = 0
+    clipped: bool = False
 
 
 class MemoryKeeper:
@@ -59,6 +82,7 @@ class MemoryKeeper:
         self._vibe_threshold = vibe_threshold
         self._budget = budget
         self._groups = groups
+        self.last_recall = Recall()
 
     async def observe(self, *, chat_id: int, user_id: int, name: str, text: str) -> bool:
         """累積一句旁觀發言，回傳是否更新了側寫；LLM 失敗時靜默跳過。"""
@@ -66,12 +90,13 @@ class MemoryKeeper:
         if not body:
             return False
         await add_observation(self._conn, chat_id, user_id, name, body, window=self._window)
+        log.info("%s" + _NOTED, prefix(), chat_id, user_id, name)
         changed = False
         try:
             changed = await self._person(chat_id, user_id, name)
             changed = await self._vibe(chat_id) or changed
-        except Exception:
-            return changed
+        except Exception as exc:
+            log.warning("%s" + _PROFILE_FAIL, prefix(), chat_id, user_id, exc)
         return changed
 
     async def _person(self, chat_id: int, user_id: int, name: str) -> bool:
@@ -82,7 +107,18 @@ class MemoryKeeper:
             self._conn, chat_id, user_id=user_id, after=old.cursor_id if old else 0
         )
         if pending < self._person_threshold:
+            log.debug(
+                "%s" + _WAIT_PERSON,
+                prefix(),
+                chat_id,
+                user_id,
+                pending,
+                self._person_threshold,
+                self._person_threshold - pending,
+            )
             return False
+        started = time.perf_counter()
+        cursor = await latest_observation_id(self._conn, chat_id, user_id=user_id)
         updated = await refresh_person(
             self._conn,
             self._llm,
@@ -93,10 +129,11 @@ class MemoryKeeper:
                 self._conn, chat_id, user_id=user_id, limit=self._window
             ),
             old=old,
-            cursor_id=await latest_observation_id(self._conn, chat_id, user_id=user_id),
+            cursor_id=cursor,
             pending=pending,
         )
         if not updated:
+            log.info("%s" + _PERSON_SAME, prefix(), chat_id, user_id, pending)
             return False
         await refresh_global(
             self._conn,
@@ -104,6 +141,16 @@ class MemoryKeeper:
             name=name,
             limit=self._groups,
             budget=self._budget,
+        )
+        log.info(
+            "%s" + _PERSON_DONE,
+            prefix(),
+            chat_id,
+            user_id,
+            pending,
+            old.cursor_id if old else 0,
+            cursor,
+            round((time.perf_counter() - started) * 1000),
         )
         return True
 
@@ -113,16 +160,37 @@ class MemoryKeeper:
             self._conn, chat_id, after=old.cursor_id if old else 0
         )
         if pending < self._vibe_threshold:
+            log.debug(
+                "%s" + _WAIT_VIBE,
+                prefix(),
+                chat_id,
+                pending,
+                self._vibe_threshold,
+                self._vibe_threshold - pending,
+            )
             return False
-        return await refresh_vibe(
+        started = time.perf_counter()
+        cursor = await latest_observation_id(self._conn, chat_id)
+        done = await refresh_vibe(
             self._conn,
             self._llm,
             chat_id=chat_id,
             rows=await recent_observations(self._conn, chat_id, limit=self._window),
             old=old,
-            cursor_id=await latest_observation_id(self._conn, chat_id),
+            cursor_id=cursor,
             pending=pending,
         )
+        if done:
+            log.info(
+                "%s" + _VIBE_DONE,
+                prefix(),
+                chat_id,
+                pending,
+                old.cursor_id if old else 0,
+                cursor,
+                round((time.perf_counter() - started) * 1000),
+            )
+        return done
 
     async def context_for(self, *, chat_id: int, user_id: int, name: str = "") -> str:
         """組出要併入 system prompt 的記憶文字；無記憶回空字串。"""
@@ -138,17 +206,26 @@ class MemoryKeeper:
         who = name.strip() or _ANON
         out: list[str] = []
         used = 0
-        for raw, body in zip(TITLES, bodies):
+        loaded: list[str] = []
+        clipped = False
+        for raw, body, block in zip(TITLES, bodies, _BLOCKS):
             title = raw.format(who=who)
             if not body:
                 continue
             piece = f"{title}\n{body}"
             if not out:
-                out.append(piece[: self._budget])
-                used = len(out[0])
+                cut = piece[: self._budget]
+                clipped = len(cut) < len(piece)
+                out.append(cut)
+                used = len(cut)
+                loaded.append(block)
             elif used + len(_GAP) + len(piece) <= self._budget:
                 out.append(piece)
                 used += len(_GAP) + len(piece)
+                loaded.append(block)
+            else:
+                clipped = True
+        self.last_recall = Recall(blocks=tuple(loaded), chars=used, clipped=clipped)
         return _GAP.join(out)
 
     async def _summary(self, scope: Scope, chat_id: int, subject_id: int) -> str:

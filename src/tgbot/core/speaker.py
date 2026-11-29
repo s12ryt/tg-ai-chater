@@ -5,16 +5,19 @@
 1. stamp()    L22  組出寫進 messages.payload 的身分戳記
 2. name_of()  L32  從 payload 取回顯示名，壞資料回空字串
 3. voiced()   L40  只替使用者的發言加上「名字：」前綴
+4. speakers() L48  數歷史裡有幾個不同的人
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 _NAME = "name"
 _UID = "user_id"
 _USER = "user"
 _SEP = "："
+_ANON = "?"
 
 
 def stamp(name: str, user_id: int | None) -> dict[str, Any] | None:
@@ -41,3 +44,16 @@ def voiced(role: str, content: str, payload: Any) -> str:
         return content
     name = name_of(payload)
     return f"{name}{_SEP}{content}" if name else content
+
+
+def speakers(rows: Sequence[Any]) -> int:
+    """歷史裡有幾個不同的人；有 id 用 id，沒 id 用名字，都沒有算同一個無名者。"""
+    seen: set[object] = set()
+    for row in rows:
+        if row.role != _USER:
+            continue
+        payload = row.payload if isinstance(row.payload, dict) else {}
+        uid = payload.get(_UID)
+        name = name_of(payload)
+        seen.add(uid if uid is not None else f"{_SEP}{name}" if name else _ANON)
+    return len(seen)

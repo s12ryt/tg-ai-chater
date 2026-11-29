@@ -6,10 +6,13 @@
 - ChatAgent._converse() : LLM 與 tool 的多輪迴圈（AC-7.1 / 7.2）
 - ChatAgent._run_tools(): 執行 tool 並把結果或錯誤回填（AC-7.3）
 - ChatAgent.last_usage  : 單次對話的用量累計（AC-19.6）
+- ChatAgent.last_rounds / last_history : 這次跑了幾輪、帶了幾則歷史幾個人（AC-25.5）
+- 模型端 log           : 失敗留 warning、DEBUG 印 system prompt（AC-25.11 / 25.12 / 25.17）
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Callable, Protocol, Sequence
 
 from ..llm import ChatMessage, LLMError, LLMReply, ToolSpec
@@ -17,14 +20,19 @@ from ..skills.injector import build_system_prompt
 from ..skills.parser import ParsedSkill
 from ..db.history import add_message, get_history
 from .persona import PERSONA
-from .speaker import stamp, voiced
+from .speaker import speakers, stamp, voiced
+from .trace import prefix
 from .usage import Usage, accumulate
+
+log = logging.getLogger("tgbot")
 
 MAX_ROUNDS = 8
 MAX_HISTORY = 40
 _EMPTY = "（模型沒有回覆內容）"
 _LLM_FAIL = "呼叫模型失敗，請稍後再試或檢查設定。"
 _UNEXPECTED = "處理訊息時發生未預期的錯誤。"
+_MODEL_FAIL = "chat=%s 呼叫模型失敗（%s）。"
+_MODEL_CRASH = "chat=%s 處理訊息時出錯（%s）。"
 _BLANK = "請輸入訊息內容。"
 _LIMIT = "已達工具呼叫輪數上限，先停在這裡。請縮小需求範圍再試。"
 
@@ -58,6 +66,8 @@ class ChatAgent:
         self._max_history = max_history
         self._max_rounds = max_rounds
         self.last_usage: Usage | None = None
+        self.last_rounds = 0
+        self.last_history = (0, 0)
 
     async def handle(
         self,
@@ -85,12 +95,18 @@ class ChatAgent:
         system = build_system_prompt(text, self._skills(), base=PERSONA)
         if context and context.strip():
             system = f"{system}\n\n{context.strip()}"
+        self.last_usage = None
+        self.last_rounds = 0
+        self.last_history = (len(rows), speakers(rows))
+        log.debug("%ssystem prompt:\n%s", prefix(), system)
 
         try:
             answer = await self._converse(system, history)
-        except LLMError:
+        except LLMError as exc:
+            log.warning(_MODEL_FAIL, chat_id, exc)
             return _LLM_FAIL
-        except Exception:
+        except Exception as exc:
+            log.warning(_MODEL_CRASH, chat_id, exc)
             return _UNEXPECTED
 
         await add_message(
@@ -103,6 +119,7 @@ class ChatAgent:
         specs = self._tools.specs()
         usage: Usage | None = None
         for _ in range(self._max_rounds):
+            self.last_rounds += 1
             stream = getattr(self._llm, "stream", None)
             reply = await (stream or self._llm.complete)(system=system, messages=messages, tools=specs)
             self.last_usage = usage = accumulate(usage, reply)
@@ -120,6 +137,7 @@ class ChatAgent:
             try:
                 result = str(await self._tools.call(call.name, call.arguments))
             except Exception as exc:
+                log.warning("%s工具 %r(%r) 失敗（%s）", prefix(), call.name, call.arguments, exc)
                 result = f"工具 {call.name!r} 執行失敗: {exc}"
             out.append(ChatMessage(role="tool", content=result, tool_call_id=call.id))
         return out

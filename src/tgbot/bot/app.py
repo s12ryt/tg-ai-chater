@@ -7,14 +7,17 @@
 - _thinking()         : 等模型期間持續送 typing，慢模型不會看起來像沒反應
 - build_router()      : 建立所有 handler（AC-8.1 ~ 8.8、AC-17.6 ~ 17.8、AC-19.4）
 - on_membership()     : 只有管理員能拉機器人進群，否則說一聲就退出（AC-22）
+- _trace()            : 每則訊息綁一個追蹤碼，讓 log 串得起來（AC-25.15）
+- _denied()           : 權限被拒時記下是誰、想做什麼（AC-25.13）
 - build_dispatcher()  : 組裝 Dispatcher
 """
 
 from __future__ import annotations
 
 import asyncio
+import time
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 
@@ -31,7 +34,9 @@ from aiogram.types import (
 
 from ..core.auth import PermissionDenied, describe_denial
 from ..core.mention import body_of, classify_message
+from ..core.trace import traced
 from .gate import joined, refusal
+from .journal import answered, heard
 from .service import BotService
 from .text import callback_data, chunk, parse_callback
 from .unknown import explain, kind_of
@@ -44,6 +49,9 @@ _MUTED = "無法在 chat=%s 發言（%s）；私人群組請確認機器人未�
 _NO_TYPING = "chat=%s 無法顯示輸入中狀態（%s）；仍會照常回覆。"
 _UNREAD = "chat=%s 收到還讀不了的 %s（%s），沒有回覆。"
 _UNINVITED = "chat=%s 由非管理員 user=%s 拉進來，已自動退出。"
+_FALLBACK = "chat=%s 回覆串失敗，改普通發送（%s）。"
+_PARTS = "chat=%s 回覆在第 %s/%s 段中斷，前面已送出 %s 段。"
+_DENIED = "chat=%s user=%s 權限不足，想做 %s 被拒。"
 _TYPING = "typing"
 _BEAT = 4.0
 
@@ -57,8 +65,8 @@ async def _send(message: Message, text: str, *, quote: bool = False, **extra: An
         try:
             await message.reply(text, **extra)
             return True
-        except TelegramAPIError:
-            pass
+        except TelegramAPIError as exc:
+            log.info(_FALLBACK, message.chat.id, exc)
     try:
         await message.answer(text, **extra)
     except TelegramAPIError as exc:
@@ -67,11 +75,14 @@ async def _send(message: Message, text: str, *, quote: bool = False, **extra: An
     return True
 
 
-async def _reply(message: Message, text: str) -> None:
-    """分段送出；第一段串起使用者那則訊息，群組裡才看得出在回誰。"""
-    for index, part in enumerate(chunk(text)):
+async def _reply(message: Message, text: str) -> int:
+    """分段送出並回傳成功送出的段數；第一段串起使用者那則訊息，群組裡才看得出在回誰。"""
+    parts = list(chunk(text))
+    for index, part in enumerate(parts):
         if not await _send(message, part, quote=index == 0):
-            return
+            log.info(_PARTS, message.chat.id, index + 1, len(parts), index)
+            return index
+    return len(parts)
 
 
 def _display(user: Any) -> str:
@@ -83,6 +94,15 @@ def _display(user: Any) -> str:
         or getattr(user, "username", "")
         or str(getattr(user, "id", ""))
     )
+
+
+def _uid(message: Message) -> int | None:
+    return message.from_user.id if message.from_user else None
+
+
+def _denied(chat_id: int | None, uid: int | None, exc: PermissionDenied) -> None:
+    """權限被拒只留 log；使用者照樣收到說明文字。"""
+    log.info(_DENIED, chat_id, uid, exc.action.value)
 
 
 async def _observe(service: BotService, message: Message, uid: int | None) -> None:
@@ -144,12 +164,16 @@ def build_router(service: BotService) -> Router:
     router = Router()
 
     async def guarded(message: Message, coro, bot: Bot) -> None:
+        started = time.perf_counter()
         try:
             async with _thinking(bot, message):
                 answer = await coro
-            await _reply(message, answer)
+            parts = await _reply(message, answer)
         except PermissionDenied as exc:
+            _denied(message.chat.id, _uid(message), exc)
             await _reply(message, describe_denial(exc.action))
+            return
+        log.info(answered(ms=round((time.perf_counter() - started) * 1000), parts=parts))
 
     @router.message(Command("start"))
     async def on_start(message: Message) -> None:
@@ -214,6 +238,7 @@ def build_router(service: BotService) -> Router:
             async with _thinking(bot, message):
                 patch_id, text = await service.patch_request(message.chat.id, uid, args)
         except PermissionDenied as exc:
+            _denied(message.chat.id, uid, exc)
             await _reply(message, describe_denial(exc.action))
             return
         parts = chunk(text)
@@ -234,6 +259,7 @@ def build_router(service: BotService) -> Router:
         try:
             text = await service.patch_decide(patch_id, uid, approve=approve)
         except PermissionDenied as exc:
+            _denied(query.message.chat.id if query.message else None, uid, exc)
             await query.answer(describe_denial(exc.action), show_alert=True)
             return
         await query.answer()
@@ -256,14 +282,25 @@ def build_router(service: BotService) -> Router:
 
     @router.message(F.text | F.caption)
     async def on_text(message: Message, bot: Bot) -> None:
-        uid = message.from_user.id if message.from_user else None
+        uid = _uid(message)
         me = await bot.me()
         decision = classify_message(
             message, bot_id=me.id, bot_username=me.username or ""
         )
         if decision.is_ambient:
             await _observe(service, message, uid)
-        elif decision.text:
+            return
+        log.info(
+            heard(
+                chat_id=message.chat.id,
+                chat_type=message.chat.type,
+                user_id=uid,
+                name=_display(message.from_user),
+                trigger=decision.trigger.name,
+                text=decision.text or body_of(message),
+            )
+        )
+        if decision.text:
             name = _display(message.from_user)
             await guarded(message, service.chat(message.chat.id, uid, decision.text, name), bot)
         else:
@@ -296,6 +333,16 @@ def build_router(service: BotService) -> Router:
             await bot.send_message(event.chat.id, refusal())
         with suppress(Exception):
             await bot.leave_chat(event.chat.id)
+
+    @router.message.outer_middleware()
+    async def _trace(
+        handler: Callable[[Message, dict[str, Any]], Awaitable[Any]],
+        event: Message,
+        data: dict[str, Any],
+    ) -> Any:
+        """每則訊息綁一個追蹤碼；同一次處理的 log 都帶同一個碼。"""
+        with traced():
+            return await handler(event, data)
 
     return router
 

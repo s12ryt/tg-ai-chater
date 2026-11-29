@@ -2,13 +2,14 @@
 
 功能實作位置：
 - build_stack()  : 建立並接線所有元件（含 DB 既有 MCP 還原、群組印象記憶）
-- main()         : 啟動 polling 並在結束時釋放資源
+- main()         : 先載入 .env 再依 LOG_LEVEL 設定 log，印設定摘要後啟動 polling，結束時釋放資源
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -22,6 +23,7 @@ from tgbot.core.memory import MemoryKeeper
 from tgbot.db.conn import open_db
 from tgbot.db.servers import list_servers
 from tgbot.llm import build_client
+from tgbot.logsetup import setup, summary
 from tgbot.mcp.hub import McpHub
 from tgbot.patch.applier import PatchApplier, make_pytest_runner
 from tgbot.patch.author import PatchAuthor
@@ -70,8 +72,8 @@ async def build_stack():
 
 
 async def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     load_dotenv(Path(__file__).with_name(".env"))
+    setup(os.environ.get("LOG_LEVEL"))
     settings, conn, llm, hub, service, refresh = await build_stack()
 
     from aiogram import Bot
@@ -80,6 +82,7 @@ async def main() -> None:
     dispatcher = build_dispatcher(service)
     task = asyncio.create_task(refresh())
     try:
+        log.info(summary(settings, await service.context_limit()))
         log.info(await prepare(bot))
         await dispatcher.start_polling(bot)
     finally:

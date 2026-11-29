@@ -2,6 +2,7 @@
 
 功能實作位置：
 - BotService.chat / start_text / help_text : 對話與說明（AC-8.1 / 8.2）；chat 附用量統計列（AC-19.5）
+- BotService.recall                        : 上一輪載入的記憶明細（AC-25.2 / 25.3）；chat 另印歷史與模型用量（AC-25.4 / 25.5），讀記憶失敗留 warning（AC-25.10）
 - BotService.mcp_add / mcp_list / mcp_remove : MCP 管理（AC-8.3）
 - BotService.skill_* / active_skills        : Skill 管理與注入來源（AC-8.4）
 - BotService.patch_request / patch_decide / patch_list : 補丁流程與核准（AC-8.5 / 8.6）
@@ -11,11 +12,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from ..config import Settings
 from ..core.auth import Action, require
 from ..core.errors import detail, listing, not_found
+from ..core.memory import Recall
 from ..db.models import PatchState
 from ..db.patches import (
     PatchStateError,
@@ -35,9 +38,12 @@ from ..patch.reloader import reload_modules
 from ..skills.loader import load_from_bytes, load_from_text
 from ..skills.parser import ParsedSkill, SkillParseError
 from .gate import allowed
+from .journal import history, modeled, recalled
 from .stats import stats_line
 from .usage import MCP_EXAMPLE, SKILL_EXAMPLE
 
+log = logging.getLogger("tgbot")
+_NO_MEMORY_DB = "chat=%s user=%s 讀記憶失敗，這輪改用無記憶對話（%s）。"
 PREVIEW = 2500
 START = (
     "我是 AI 對話機器人，直接傳訊息就能聊天。\n\n"
@@ -85,21 +91,37 @@ class BotService:
         """只有設定的管理員能把機器人拉進群組；沒設名單就誰都不行。"""
         return allowed(user_id, self._settings.admin_ids)
 
+    def recall(self) -> Recall:
+        """上一輪載入了哪些記憶；記憶元件缺席就當作沒有。"""
+        return getattr(self._memory, "last_recall", None) or Recall()
+
     async def chat(self, chat_id: int, user_id: int | None, text: str, name: str = "") -> str:
         require(self._settings, user_id, Action.CHAT)
+        context = await self._context(chat_id, user_id, name)
+        log.info(recalled("", user_id=user_id, **vars(self.recall())))
         answer = await self._agent.handle(
             chat_id,
             text,
-            context=await self._context(chat_id, user_id, name),
+            context=context,
             speaker=name,
             speaker_id=user_id,
         )
+        rows, people = getattr(self._agent, "last_history", (0, 0))
+        log.info(history("", rows=rows, speakers=people))
         usage = getattr(self._agent, "last_usage", None)
+        log.info(
+            modeled(
+                "",
+                ms=round(usage.elapsed * 1000) if usage else 0,
+                tokens=usage.prompt_tokens + usage.completion_tokens if usage else None,
+                rounds=getattr(self._agent, "last_rounds", 0),
+            )
+        )
         if usage is None:
             return answer
-        return f"{answer}\n\n{stats_line(usage, await self._context_limit())}"
+        return f"{answer}\n\n{stats_line(usage, await self.context_limit())}"
 
-    async def _context_limit(self) -> int | None:
+    async def context_limit(self) -> int | None:
         """讀上下文總量設定；未設定或讀取失敗回 None，不得中斷對話。"""
         try:
             raw = await get_setting(self._conn, CONTEXT_LIMIT)
@@ -113,7 +135,8 @@ class BotService:
             return ""
         try:
             return await self._memory.context_for(chat_id=chat_id, user_id=user_id, name=name)
-        except Exception:
+        except Exception as exc:
+            log.warning(_NO_MEMORY_DB, chat_id, user_id, exc)
             return ""
 
     async def observe(
