@@ -1,11 +1,11 @@
 """側寫產生：個人印象與群氛圍交給 LLM，全局印象以規則合併（AC-16.2 ~ 16.5）。
 
 功能實作位置：
-1. PERSON_SYSTEM / VIBE_SYSTEM  L18  兩種摘要指令
-2. transcript                   L40  把觀察列整理成可讀逐行文字
-3. ask                          L52  呼叫 LLM 取純文字摘要（空白視為失敗）
-4. refresh_person / refresh_vibe L62  寫入個人與群氛圍側寫
-5. refresh_global               L108  以各群側寫合併出全局側寫（不呼叫 LLM）
+1. PERSON_SYSTEM / VIBE_SYSTEM  L19 / L26  兩種摘要指令；別人的觀點不可寫成這個人的（AC-29A.6）
+2. transcript                   L35  把觀察列整理成可讀逐行文字
+3. ask                          L44  呼叫 LLM 取純文字摘要（空白視為失敗）
+4. refresh_person / refresh_vibe L52 / L95  寫入個人與群氛圍側寫；around 是只當背景的群內對話（AC-29A.1）
+5. refresh_global               L125  以各群側寫合併出全局側寫（不呼叫 LLM），每條標出來源群（AC-29B.1）
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ PERSON_SYSTEM = (
     "你是對話記錄的觀察者。根據既有印象與最近發言，更新對這個人的側寫。"
     "只寫三到五句繁體中文，描述說話風格、關注話題與明顯偏好。"
     "開頭先寫出這個人的名字，後面才接描述，這樣群裡才分得出側寫屬於誰。"
+    "背景對話只用來理解這個人的話在回應什麼，別人的觀點不可以寫成這個人的。"
     "不要逐條複述發言，不要臆測隱私，不要加標題或項目符號。"
 )
 VIBE_SYSTEM = (
@@ -59,12 +60,22 @@ async def refresh_person(
     old: ImpressionRow | None,
     cursor_id: int,
     pending: int,
+    around: Sequence[ObservationRow] = (),
 ) -> bool:
-    """更新某人在本群的側寫；LLM 無產出時不寫入也不推進游標。"""
+    """更新某人在本群的側寫；LLM 無產出時不寫入也不推進游標。
+
+    around 是同期的群內對話，只當背景，讓「對啊我也這樣」這種話看得出在回應什麼。
+    """
     body = (
+        f"要側寫的人：{name}\n"
         f"現有印象：{old.summary if old else _NONE}\n\n"
-        f"最近發言：\n{transcript(rows, with_name=True)}"
+        f"這個人的發言：\n{transcript(rows, with_name=True)}"
     )
+    if around:
+        body += (
+            "\n\n當時的群內對話（只是背景，不要寫進側寫）：\n"
+            f"{transcript(around, with_name=True)}"
+        )
     summary = await ask(llm, PERSON_SYSTEM, body)
     if not summary:
         return False
@@ -114,7 +125,10 @@ async def refresh_vibe(
 async def refresh_global(
     conn: Any, *, subject_id: int, name: str, limit: int, budget: int
 ) -> None:
-    """把最近更新的幾個群側寫合併為全局側寫，長度以 budget 為上限。"""
+    """把最近更新的幾個群側寫合併為全局側寫，長度以 budget 為上限。
+
+    每條標出來源群，不然幾個群的印象會混成一團看不出哪句來自哪裡。
+    """
     rows = await list_impressions(conn, scope=Scope.CHAT, subject_id=subject_id, limit=limit)
     if not rows:
         return
@@ -124,6 +138,6 @@ async def refresh_global(
         chat_id=0,
         subject_id=subject_id,
         name=name,
-        summary="\n".join(f"- {row.summary}" for row in rows)[:budget],
+        summary="\n".join(f"- 群 {row.chat_id}：{row.summary}" for row in rows)[:budget],
         observed=sum(row.observed for row in rows),
     )

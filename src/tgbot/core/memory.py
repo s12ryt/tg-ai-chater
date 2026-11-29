@@ -1,11 +1,11 @@
 """印象記憶：旁觀累積、達門檻摘要、回覆時組出注入文字（AC-16）。
 
 功能實作位置：
-1. 預設參數與 log 常數   L29  WINDOW / RECENT / 門檻 / TITLES / _BLOCKS；Recall L56
-2. MemoryKeeper.observe L87  寫入旁觀原文並按門檻觸發摘要（失敗不拋、不推進游標）；寫入留 log（AC-25.7）
-3. MemoryKeeper._person L102  個人側寫門檻判定與更新（含全局合併）；還差幾則走 DEBUG、刷新留 log（AC-25.8 / 25.9）
-4. MemoryKeeper._vibe   L157  群氛圍門檻判定與更新（獨立游標）；log 同上
-5. MemoryKeeper.context_for L195  依固定順序組出注入文字並受預算裁切，並記下 last_recall
+1. 預設參數與 log 常數   L29  WINDOW / RECENT / 門檻 / TITLES / _BLOCKS；導讀 _GUIDE L43、Recall L62
+2. MemoryKeeper.observe L93  寫入旁觀原文並按門檻觸發摘要（失敗不拋、不推進游標）；寫入留 log（AC-25.7）；profile=False 只推氛圍（AC-29C.1）
+3. MemoryKeeper._person L114  個人側寫門檻判定與更新（含全局合併）；還差幾則走 DEBUG、刷新留 log（AC-25.8 / 25.9）；另餵群內背景當上下文（AC-29A.1）
+4. MemoryKeeper._vibe   L170  群氛圍門檻判定與更新（獨立游標）；log 同上
+5. MemoryKeeper.context_for L208  依固定順序組出注入文字並受預算裁切，並記下 last_recall；最前面前置導讀（AC-29D.1）
 """
 
 from __future__ import annotations
@@ -40,6 +40,12 @@ TITLES = (
 )
 _GAP = "\n\n"
 _ANON = "這位使用者"
+_GUIDE = (
+    "# 怎麼讀下面的記憶\n"
+    "「這個群的氛圍」講的是整個群，不是 {who} 一個人。\n"
+    "「關於 {who}」兩段才是這個人，一段只看本群，一段是其他群累積的。\n"
+    "「最近說過」是 {who} 自己的原話，裡面沒有別人的發言。"
+)
 _BLOCKS = ("氛圍", "本群側寫", "跨群側寫", "最近發言")
 _NOTED = "旁觀 chat=%s user=%s %s 記下一則"
 _WAIT_PERSON = "旁觀 chat=%s user=%s 本群側寫 %s/%s 則，還差 %s 則"
@@ -84,8 +90,13 @@ class MemoryKeeper:
         self._groups = groups
         self.last_recall = Recall()
 
-    async def observe(self, *, chat_id: int, user_id: int, name: str, text: str) -> bool:
-        """累積一句旁觀發言，回傳是否更新了側寫；LLM 失敗時靜默跳過。"""
+    async def observe(
+        self, *, chat_id: int, user_id: int, name: str, text: str, profile: bool = True
+    ) -> bool:
+        """累積一句旁觀發言，回傳是否更新了側寫；LLM 失敗時靜默跳過。
+
+        profile=False 用在機器人自己的回覆：進得了群氛圍，但不替機器人做個人側寫。
+        """
         body = (text or "").strip()
         if not body:
             return False
@@ -93,7 +104,8 @@ class MemoryKeeper:
         log.info("%s" + _NOTED, prefix(), chat_id, user_id, name)
         changed = False
         try:
-            changed = await self._person(chat_id, user_id, name)
+            if profile:
+                changed = await self._person(chat_id, user_id, name)
             changed = await self._vibe(chat_id) or changed
         except Exception as exc:
             log.warning("%s" + _PROFILE_FAIL, prefix(), chat_id, user_id, exc)
@@ -128,6 +140,7 @@ class MemoryKeeper:
             rows=await recent_observations(
                 self._conn, chat_id, user_id=user_id, limit=self._window
             ),
+            around=await recent_observations(self._conn, chat_id, limit=self._window),
             old=old,
             cursor_id=cursor,
             pending=pending,
@@ -225,6 +238,10 @@ class MemoryKeeper:
                 loaded.append(block)
             else:
                 clipped = True
+        guide = _GUIDE.format(who=who)
+        if out and used + len(_GAP) + len(guide) <= self._budget:
+            out.insert(0, guide)
+            used += len(_GAP) + len(guide)
         self.last_recall = Recall(blocks=tuple(loaded), chars=used, clipped=clipped)
         return _GAP.join(out)
 
