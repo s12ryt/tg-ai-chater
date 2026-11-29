@@ -348,3 +348,33 @@
 
 - 「魚片」等設定來自媒體報導與社群共識，非官方文件，未來社群認知可能再變
 - 人設是提示詞，實際口吻仍受模型本身影響，未做真人對話觀感驗收
+
+## 第十二階段：詳細 log 與追蹤碼（第 41 輪）
+
+使用者需求原話：「添加在log打印更詳細的東西(請你自己也想一些並列出來給我選),例如當前要回覆的userid,以及記憶載沒載入,或是之前對於這個user有沒有記憶」
+
+### 選擇結果（question 工具）
+四組共 17 項全選；隱私尺度取「印 id、名字、內容前 30 字」。驗收標準見 question.md 的 AC-25（25.1 ~ 25.21）。
+
+### 實作（六個單元，皆先 RED 再 GREEN）
+- A. `core/trace.py`：`tag()` 6 字元 hex 追蹤碼、`snip()` 裁切前 30 字、`traced()` / `current()` / `prefix()`（ContextVar）；`bot/journal.py`：`heard` / `recalled` / `history` / `modeled` / `answered` 五個純函式；`core/memory.py` 新增 `Recall` 與 `last_recall`，`context_for` 回報載入明細
+- B. `bot/app.py`：`@router.message.outer_middleware()` 一處綁追蹤碼（不改任何 handler / service 簽名）；收到 / 完成 / 回覆中斷 / 回覆串降級 / 權限被拒五種 log；既有四條 log 完全不動
+- C. `core/speaker.py` 新增 `speakers(rows)`；`core/agent.py` 新增 `last_rounds` / `last_history`、DEBUG 印 system prompt、模型失敗 / 未預期錯誤 / 工具失敗留 WARNING
+- D. `bot/service.py`：`recall()`、`_context_limit` 改名公開 `context_limit()`、`chat()` 印記憶 / 歷史 / 模型三行、讀記憶失敗留 WARNING（原本靜默回空字串，是真缺陷）
+- E. `core/memory.py`：旁觀寫入 INFO、門檻未達 DEBUG「還差 N 則」、側寫刷新 INFO 帶累積則數 / 游標 / 耗時、失敗 WARNING
+- F. `logsetup.py`（新）：`level_of()` 無效值退回 INFO、`setup()`、`summary()` 絕不印 token / api key；`run.py` 改成先 `load_dotenv` 再設定 log（原本 basicConfig 在 load_dotenv 之前，.env 的 LOG_LEVEL 根本讀不到），啟動印設定摘要；`.env.example` 加 `LOG_LEVEL=INFO`
+
+### 設計取捨
+- 追蹤碼用 ContextVar 傳遞，不動任何簽名，避免再打爛十幾個測試替身
+- 「第幾則 / 差幾則才刷新」走 DEBUG（AC-25.9 平時不吵），INFO 只印誰在哪個群被記下
+- core 層只用 `logging.getLogger("tgbot")` + `prefix()`，不 import `bot.journal`（避免反向依賴）
+
+### 測試
+新增 9 個測試檔共 121 項；全套 **1032 passed**（舊基線 911）。RED 証據：`ModuleNotFoundError`（trace / journal / logsetup）、`AttributeError: last_recall`、`assert '…' in ''`（app / service / memory / agent 完全沒 log）。
+
+### 過程中踩的坑
+同一批 edit 可能在「遺失的一輪」先被套用，而可見的那一輪回報找不到 oldString；照回報重送會疊出重複行（曾疊出兩份常數、兩行 import、兩行啟動摘要）。教訓：edit 回報失敗時先 grep / read 驗証實際檔案，不要重送；插入式 edit 做成冪等（錨點包含會被吃掉的上下文）。
+
+### 剩餘風險
+- 未對真實 Telegram 驗証，僅以真實 Dispatcher + 假 session 驗証
+- 啟動摘要的 context 上限只反映啟動當下的 DB 設定，之後用 /ctx 改了不會更新該行

@@ -150,3 +150,13 @@
 - 改人設前先 grep 測試檔有沒有硬碼舊字串。`tests/test_persona.py` 的 needles 含 `"token"`，整檔重寫後會變成假失敗（本輪有先處理，所以 911 全綠）
 - 人設測試用「關鍵字在不在 PERSONA 裡」的方式驗，比驗全文相等好維護：既能守住不能破的設定，又允許行文自由調整
 - `PERSONA` 是 `build_system_prompt(base=PERSONA)` 的基底，改它會影響所有對話，但不影響側寫與氛圍摘要（那兩個用 `profile.py` 自己的 system）
+- 追蹤碼用 ContextVar（core/trace.py 的 traced / current / prefix）傳遞，不要為了傳追蹤碼去改 handler / service 簽名：改一次簽名就得跟著改十幾個測試假替身
+- core 層（memory.py / agent.py）要寫 log 只用 logging.getLogger("tgbot") 加 core.trace.prefix，不可 import bot.journal，否則 core 反向依賴 bot
+- core/usage.py 的 Usage.elapsed 單位是「秒」（perf_counter 差值，stats.py 用 completion_tokens / elapsed 算 tokens/s）；log 的毫秒要乘 1000
+- aiogram 的 SendMessage 方法物件只有 chat_id，沒有 chat；假 session 回假 Message 時直接用已知的 Chat(id=…)
+- write 工具不能覆蓋既有檔（會回 File already exists），既有檔一律用 edit
+- 【工具可靠度】同一批 edit 可能在「遺失的一輪」先被套用，而看得到的那一輪回報 Could not find oldString。任何 edit 回報失敗時先 read / grep 驗証實際檔案，不要重送；純插入式 edit 會疊出重複行，追加式寫入（Add-Content）會重複追加。對策：插入式 edit 的 oldString 要包含會被吃掉的上下文（做成冪等），追加前先用 Select-String -Quiet 查標記
+- run.py 的 load_dotenv 必須在 logging 設定之前，否則 .env 的 LOG_LEVEL 讀不到
+- logging.getLevelName 對未知名稱回字串（"Level XXX"）、對 NOTSET 回 0，兩種都要退回 INFO
+- bot/service.py 的 _context_limit 已改名公開為 context_limit()（無測試直接呼叫舊名，安全改名）
+- 「還差幾則才刷新側寫」走 DEBUG：預設 INFO 下群裡每則旁觀訊息只印一行，不洗版

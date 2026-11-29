@@ -9,6 +9,7 @@ Telegram AI 對話機器人，可透過訊息安裝 MCP server、安裝 Skill，
 | 對話 | 私聊直接回覆；群組只在 @機器人 或回覆機器人訊息時回覆，支援多輪 function calling；圖文的 `caption` 一樣算 |
 | 回應體驗 | 等模型期間顯示「輸入中…」並每 4 秒刷新；回覆用 Telegram「回覆」串起發問的那則訊息 |
 | 啟動自檢 | 開機自動清除殘留 webhook，並印出 privacy mode、username、webhook 三項檢查的中文報告 |
+| 可觀測性 | 每則訊息一個追蹤碼，log 記得下是誰、載了哪些記憶、模型用量與耗時；`LOG_LEVEL` 可切 DEBUG 印完整 system prompt |
 | 拉群守門 | 只有 `ADMIN_IDS` 名單上的人能把機器人拉進群，其他人拉就說明原因後自動退出 |
 | 群裡分得出誰是誰 | 每則發言都帶說話者名字送進模型，側寫與最近發言也標名，多人同時聊不會把 A 的事記到 B 身上 |
 | 群組印象 | 群裡沒 @ 的訊息只累積不回覆，累積到門檻才產生側寫；下次對話注入「群氛圍 + 本群個人 + 跨群個人 + 最近原文」四段記憶 |
@@ -38,7 +39,7 @@ Telegram AI 對話機器人，可透過訊息安裝 MCP server、安裝 Skill，
 ```bash
 python -m venv .venv
 .venv/Scripts/pip install -e ".[dev]"
-cp .env.example .env   # 填入 TG_BOT_TOKEN、ADMIN_IDS、PATCH_APPROVER_IDS、LLM_API_KEY
+cp .env.example .env   # 填入 TG_BOT_TOKEN、ADMIN_IDS、PATCH_APPROVER_IDS、LLM_API_KEY；LOG_LEVEL 可選
 python run.py
 ```
 
@@ -75,6 +76,35 @@ docker run --env-file .env -v "$PWD/data:/app/data" tg-ai-chater
 | 收到訊息但群裡沒回覆 | 私人群組限制了機器人發言 | 確認機器人未被限制發言，或設為管理員；log 會出現「無法在 chat=… 發言」 |
 
 log 另外會記下收到但還讀不了的附件型別（`chat=… 收到還讀不了的 sticker`），不會再出現只有 `Update is not handled` 而查不到原因的情況。
+
+## Log 與追蹤碼
+
+`.env` 的 `LOG_LEVEL` 控制 log 等級：`DEBUG` / `INFO` / `WARNING` / `ERROR`，不填或寫錯一律當 `INFO`。啟動時第一行是設定摘要（admin 人數、模型、歷史則數、context 上限、記憶門檻），**不會印 token 與 API key**。
+
+每則訊息處理時都帶一個 6 字元的追蹤碼，群裡多人同時聊也能把同一輪的 log 串起來看：
+
+```text
+啟動設定：admin 1 人、核准人 1 人、模型 openai/deepseek-chat、歷史 40 則、工具上限 8 輪、context 上限 未設、記憶門檻 側寫 10 則 / 氛圍 30 則
+[a1b2c3] 收到 chat=-1001234 supergroup user=202 小明 觸發=MENTION 長度=10「你好，幫我查一下天氣」
+[a1b2c3] 記憶 user=202 載入=氛圍+本群側寫 共 420 字
+[a1b2c3] 歷史 12則 3人
+[a1b2c3] 模型 耗時=1530ms token=812 工具=1輪
+[a1b2c3] 完成 耗時=1620ms 分=1段
+```
+
+| 行 | 意思 |
+| --- | --- |
+| 收到 | 哪個群、哪種聊天、誰說的、為什麼觸發（@ / 回覆 / 私聊）、內容長度與前 30 字 |
+| 記憶 | 這個人載入了哪些記憶（氛圍 / 本群側寫 / 跨群側寫 / 最近發言）、共幾字；完全沒有就寫「完全沒有記憶」 |
+| 歷史 | 這次帶了幾則歷史、裡面有幾個不同說話者 |
+| 模型 | 模型耗時、token 用量、工具呼叫幾輪 |
+| 完成 | 從收到到送完的總耗時、回覆切成幾段 |
+| 旁觀 | 群裡沒 @ 的訊息被記下（誰、哪個群）；「還差幾則才刷新側寫」只在 DEBUG |
+| 側寫 | 側寫或氛圍刷新了：累積幾則、游標從哪推到哪、耗時 |
+
+出錯時留 WARNING：讀記憶失敗、呼叫模型失敗、工具失敗、無法在群裡發言。權限被拒、回覆中斷、回覆串降級成普通發送則留 INFO。
+
+隱私尺度：log 會印 user id、顯示名與訊息內容前 30 字；`LOG_LEVEL=DEBUG` 另會印出完整 system prompt（含注入的記憶）。
 
 ## 權限模型
 
