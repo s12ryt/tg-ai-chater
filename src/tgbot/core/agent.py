@@ -2,12 +2,14 @@
 
 功能實作位置：
 - MAX_ROUNDS            : 預設 tool 輪數上限（AC-7.2）
-- ChatAgent.handle()    : 單次使用者訊息的完整處理（AC-7.1 / 7.4 / 7.5 / 17.1），以 PERSONA 為系統指示基底（AC-18）
+- ChatAgent.handle()    : 單次使用者訊息的完整處理（AC-7.1 / 7.4 / 7.5 / 17.1），以 PERSONA 為系統指示基底（AC-18）；歷史依 session 隔離（AC-31-C.1）
 - ChatAgent._converse() : LLM 與 tool 的多輪迴圈（AC-7.1 / 7.2）
 - ChatAgent._run_tools(): 執行 tool 並把結果或錯誤回填（AC-7.3）
 - ChatAgent.last_usage  : 單次對話的用量累計（AC-19.6）
 - ChatAgent.last_rounds / last_history : 這次跑了幾輪、帶了幾則歷史幾個人（AC-25.5）
 - 模型端 log           : 失敗留 warning、DEBUG 印 system prompt（AC-25.11 / 25.12 / 25.17）
+- 環境時間注入          : tz 有值就每輪把時間行放在人設之後、記憶之前（AC-26.1 / 26.6）
+- 回覆歸屬              : 機器人回覆記下回給誰，並宣告本輪發話者（AC-28.1 / 28.7 / 28.9）
 """
 
 from __future__ import annotations
@@ -19,8 +21,9 @@ from ..llm import ChatMessage, LLMError, LLMReply, ToolSpec
 from ..skills.injector import build_system_prompt
 from ..skills.parser import ParsedSkill
 from ..db.history import add_message, get_history
+from .clock import now_line
 from .persona import PERSONA
-from .speaker import speakers, stamp, voiced
+from .speaker import facing, speakers, stamp, voiced
 from .trace import prefix
 from .usage import Usage, accumulate
 
@@ -58,6 +61,7 @@ class ChatAgent:
         skills: Callable[[], list[ParsedSkill]] | None = None,
         max_history: int = MAX_HISTORY,
         max_rounds: int = MAX_ROUNDS,
+        tz: str | None = None,
     ) -> None:
         self._conn = conn
         self._llm = llm
@@ -65,6 +69,7 @@ class ChatAgent:
         self._skills = skills or (lambda: [])
         self._max_history = max_history
         self._max_rounds = max_rounds
+        self._tz = (tz or "").strip()
         self.last_usage: Usage | None = None
         self.last_rounds = 0
         self.last_history = (0, 0)
@@ -77,6 +82,7 @@ class ChatAgent:
         context: str = "",
         speaker: str = "",
         speaker_id: int | None = None,
+        session_id: str = "",
     ) -> str:
         if not text or not text.strip():
             return _BLANK
@@ -87,12 +93,19 @@ class ChatAgent:
             text,
             payload=stamp(speaker, speaker_id),
             max_history=self._max_history,
+            session_id=session_id,
         )
-        rows = await get_history(self._conn, chat_id, limit=self._max_history)
+        rows = await get_history(
+            self._conn, chat_id, limit=self._max_history, session_id=session_id
+        )
         history = [
             ChatMessage(role=r.role, content=voiced(r.role, r.content, r.payload)) for r in rows
         ]
         system = build_system_prompt(text, self._skills(), base=PERSONA)
+        if self._tz:
+            system = f"{system}\n\n{now_line(self._tz)}"
+        if who := facing(speaker):
+            system = f"{system}\n\n{who}"
         if context and context.strip():
             system = f"{system}\n\n{context.strip()}"
         self.last_usage = None
@@ -110,7 +123,13 @@ class ChatAgent:
             return _UNEXPECTED
 
         await add_message(
-            self._conn, chat_id, "assistant", answer, max_history=self._max_history
+            self._conn,
+            chat_id,
+            "assistant",
+            answer,
+            payload=stamp(speaker, speaker_id),
+            max_history=self._max_history,
+            session_id=session_id,
         )
         return answer
 

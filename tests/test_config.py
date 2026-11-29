@@ -44,6 +44,26 @@ class TestLoadSettings:
             load_settings({})
         assert "TG_BOT_TOKEN" in str(exc.value)
 
+    def test_bot_tz_defaults_to_utc(self):
+        assert load_settings(MIN_ENV).bot_tz == "UTC"
+
+    def test_bot_tz_reads_iana_name(self):
+        assert load_settings({**MIN_ENV, "BOT_TZ": " Asia/Taipei "}).bot_tz == "Asia/Taipei"
+
+    @pytest.mark.parametrize("raw", ["", "   "])
+    def test_blank_bot_tz_still_means_utc(self, raw):
+        """留空不等於關掉時間，否則使用者清掉 BOT_TZ 會靜默失去時間行。"""
+        assert load_settings({**MIN_ENV, "BOT_TZ": raw}).bot_tz == "UTC"
+
+    def test_privacy_prefix_defaults_to_dollar_dfu(self):
+        assert load_settings(MIN_ENV).privacy_prefix == "$$dfu"
+
+    def test_privacy_prefix_can_be_customised(self):
+        assert load_settings({**MIN_ENV, "PRIVACY_PREFIX": "!!secret"}).privacy_prefix == "!!secret"
+
+    def test_privacy_prefix_empty_string_disables_the_feature(self):
+        assert load_settings({**MIN_ENV, "PRIVACY_PREFIX": ""}).privacy_prefix == ""
+
     def test_blank_token_raises(self):
         with pytest.raises(ConfigError):
             load_settings({"TG_BOT_TOKEN": "   "})

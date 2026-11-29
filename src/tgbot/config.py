@@ -1,11 +1,12 @@
 """設定載入與權限集合解析（AC-1.1 ~ AC-1.3）。
 
 功能實作位置：
-1. ConfigError            L25   設定錯誤型別
-2. parse_ids              L29   逗號分隔 Telegram id -> frozenset[int]
+1. ConfigError            L24   設定錯誤型別
+2. parse_ids              L28   逗號分隔 Telegram id -> frozenset[int]
 3. Settings               L45   不可變設定載體，敏感欄位不入 repr
-4. load_settings          L92   從 Mapping/os.environ 載入並驗證
-5. _positive_int/_float   L72   數值欄位驗證輔助
+4. load_settings          L108  從 Mapping/os.environ 載入並驗證
+5. _positive_int/_float   L71   數值欄位驗證輔助
+6. _optional              L97   未設用預設、明確空字串代表停用（PRIVACY_PREFIX）
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
+
+from .core.privacy import PREFIX
 
 PROVIDERS = frozenset({"openai", "anthropic"})
 _ROOT = Path(__file__).resolve().parents[2]
@@ -56,6 +59,8 @@ class Settings:
     max_tool_rounds: int
     mcp_tool_timeout: float
     skill_inject_budget: int
+    bot_tz: str = "UTC"
+    privacy_prefix: str = PREFIX
 
     def is_admin(self, user_id: int | None) -> bool:
         return user_id is not None and user_id in self.admin_ids
@@ -88,6 +93,12 @@ def _positive_float(env: Mapping[str, str], key: str, default: float) -> float:
     if value <= 0:
         raise ConfigError(f"{key} 必須大於 0，收到 {value}")
     return value
+
+
+def _optional(env: Mapping[str, str], key: str, default: str) -> str:
+    """未設定時用預設值；明確設成空字串代表停用該功能。"""
+    raw = env.get(key)
+    return default if raw is None else raw.strip()
 
 
 def _resolve(root: Path, raw: str) -> Path:
@@ -124,4 +135,6 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         max_tool_rounds=_positive_int(env, "MAX_TOOL_ROUNDS", 8),
         mcp_tool_timeout=_positive_float(env, "MCP_TOOL_TIMEOUT", 60.0),
         skill_inject_budget=_positive_int(env, "SKILL_INJECT_BUDGET", 6000),
+        bot_tz=(env.get("BOT_TZ") or "").strip() or "UTC",
+        privacy_prefix=_optional(env, "PRIVACY_PREFIX", PREFIX),
     )

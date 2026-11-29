@@ -53,6 +53,7 @@ async def build_stack():
             skills=lambda: skills_box,
             max_history=settings.max_history,
             max_rounds=settings.max_tool_rounds,
+            tz=settings.bot_tz,
         ),
         mcp=hub,
         memory=MemoryKeeper(conn=conn, llm=llm, budget=settings.skill_inject_budget // 4),

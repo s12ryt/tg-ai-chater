@@ -1,10 +1,10 @@
 """AC-23：群聊裡誰是誰不能混在一起。
 
-1. TestHistoryCarriesName  L47   歷史送進 LLM 時帶著說話者的名字
-2. TestTwoPeople           L85   兩個人輪流發言，各自的話歸各自
-3. TestNoName              L126  沒名字時行為與舊版一致（回歸保護）
-4. TestPayloadStored       L152  名字與 id 真的落到 messages.payload
-5. TestServiceWiring       L178  service.chat 把名字一路傳到 agent 與記憶
+1. TestHistoryCarriesName  L73   歷史送進 LLM 時帶著說話者的名字
+2. TestTwoPeople           L97   兩個人輪流發言，各自的話歸各自
+3. TestNoName              L123  沒名字時行為與舊版一致（回歸保護）
+4. TestPayloadStored       L135  名字與 id 落到 messages.payload，機器人那則記回給誰（AC-28.1）
+5. TestServiceWiring       L167  service.chat 把名字一路傳到 agent 與記憶
 """
 
 import pytest
@@ -76,12 +76,15 @@ class TestHistoryCarriesName:
         await agent(conn, llm).handle(CHAT, "我叫小明", speaker="小明", speaker_id=MING)
         assert ("user", "小明：我叫小明") in texts(llm)
 
-    async def test_assistant_line_is_not_prefixed(self, conn):
+    async def test_assistant_line_is_not_treated_as_a_speaker(self, conn):
+        """機器人的話標的是「回給誰」，不能用「名字：」否則模型會以為那是對方說的（AC-28.4）。"""
         llm = FakeLLM(answer="你好小明")
         bot = agent(conn, llm)
         await bot.handle(CHAT, "嗨", speaker="小明", speaker_id=MING)
         await bot.handle(CHAT, "還在嗎", speaker="小明", speaker_id=MING)
-        assert ("assistant", "你好小明") in texts(llm)
+        said = [c for r, c in texts(llm) if r == "assistant"]
+        assert "小明：你好小明" not in said
+        assert "（回小明）你好小明" in said
 
     async def test_name_appears_in_every_later_turn(self, conn):
         llm = FakeLLM()
@@ -137,9 +140,17 @@ class TestPayloadStored:
         said = next(r for r in rows if r.role == "user")
         assert said.payload == {"name": "小明", "user_id": MING}
 
-    async def test_assistant_payload_stays_empty(self, conn):
+    async def test_assistant_payload_records_who_it_answered(self, conn):
+        """回覆對象要留下來，別人接著發言時才分得出那句不是對他說的（AC-28.1）。"""
         llm = FakeLLM()
         await agent(conn, llm).handle(CHAT, "嗨", speaker="小明", speaker_id=MING)
+        rows = await get_history(conn, CHAT, limit=10)
+        said = next(r for r in rows if r.role == "assistant")
+        assert said.payload == {"name": "小明", "user_id": MING}
+
+    async def test_assistant_payload_empty_without_speaker(self, conn):
+        llm = FakeLLM()
+        await agent(conn, llm).handle(CHAT, "嗨")
         rows = await get_history(conn, CHAT, limit=10)
         said = next(r for r in rows if r.role == "assistant")
         assert said.payload is None
