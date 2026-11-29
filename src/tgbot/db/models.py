@@ -4,8 +4,8 @@
 1. PatchState       L16  補丁狀態枚舉
 2. ALLOWED          L28  合法狀態轉移表
 3. Scope            L38  印象範圍（本群個人 / 全局個人 / 群氛圍）
-4. MessageRow / ServerRow / SkillRow / PatchRow  L48  第一階段資料列
-5. ObservationRow / ImpressionRow                L90  記憶資料列
+4. MessageRow / BotMessageRow / ServerRow / SkillRow / PatchRow  L48  第一階段資料列
+5. ObservationRow / ImpressionRow                L99  記憶資料列
 """
 
 from __future__ import annotations
@@ -50,6 +50,18 @@ class MessageRow:
     content: str
     payload: dict[str, Any] | None
     created_at: str
+    session_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class BotMessageRow:
+    """機器人送出的 Telegram 訊息 → 所屬 session；被回覆時據此接續（AC-31-B.5）。"""
+
+    chat_id: int
+    message_id: int
+    session_id: str
+    user_id: int
+    row_id: int = 0
 
 
 @dataclass(frozen=True, slots=True)
